@@ -4,6 +4,7 @@ import androidx.room.Dao
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
+import androidx.room.Transaction
 import androidx.room.Update
 import kotlinx.coroutines.flow.Flow
 
@@ -35,6 +36,12 @@ interface StickerDao {
 
     @Query("SELECT COUNT(*) FROM stickers")
     fun observeCount(): Flow<Int>
+
+    @Query("SELECT COUNT(*) FROM stickers WHERE previewPath = :path OR whatsappWebpPath = :path OR sourceImagePath = :path")
+    suspend fun countReferencingImagePath(path: String): Int
+
+    @Query("SELECT COUNT(*) FROM stickers WHERE audioPath = :path")
+    suspend fun countReferencingAudioPath(path: String): Int
 }
 
 @Dao
@@ -86,6 +93,17 @@ interface StickerPackDao {
 
     @Query("UPDATE sticker_packs SET exportStatus = :status, imageDataVersion = imageDataVersion + 1, updatedAt = :updatedAt WHERE id = :packId")
     suspend fun updateExportStatus(packId: String, status: String, updatedAt: Long)
+
+    @Query("UPDATE sticker_packs SET trayIconPath = :trayIconPath, imageDataVersion = imageDataVersion + 1, updatedAt = :updatedAt WHERE id = :packId")
+    suspend fun updateTrayIconPath(packId: String, trayIconPath: String, updatedAt: Long)
+
+    @Transaction
+    suspend fun replacePackRefs(packId: String, orderedStickerIds: List<String>) {
+        clearPackRefs(packId)
+        orderedStickerIds.forEachIndexed { index, stickerId ->
+            insertCrossRef(PackStickerCrossRef(packId, stickerId, index))
+        }
+    }
 }
 
 @Dao
@@ -104,4 +122,7 @@ interface AudioClipDao {
 
     @Query("SELECT COUNT(*) FROM audio_clips")
     fun observeCount(): Flow<Int>
+
+    @Query("SELECT COUNT(*) FROM audio_clips WHERE filePath = :path")
+    suspend fun countByFilePath(path: String): Int
 }

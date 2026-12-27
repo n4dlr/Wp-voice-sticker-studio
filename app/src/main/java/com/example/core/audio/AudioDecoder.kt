@@ -28,6 +28,8 @@ class AudioDecoder(private val context: Context) {
             "audio/*",
             "video/mp4"
         )
+        private const val MAX_WAV_BYTES = 64L * 1024L * 1024L
+        private const val MAX_EMPTY_POLLS = 500
     }
 
     fun decodeFile(file: File, maxDecodeSeconds: Int = 60): Result<PcmBuffer> = runCatching {
@@ -53,8 +55,19 @@ class AudioDecoder(private val context: Context) {
             context.contentResolver.openInputStream(uri)?.use { it.read(header) } ?: 0
         }.getOrDefault(0)
         if (headerRead >= 12 && WavCodec.isWavHeaderBytes(header)) {
-            val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                ?: error("Could not read selected WAV file.")
+            val bytes = context.contentResolver.openInputStream(uri)?.use { stream ->
+                val out = java.io.ByteArrayOutputStream()
+                val buf = ByteArray(16 * 1024)
+                var total = 0L
+                while (true) {
+                    val n = stream.read(buf)
+                    if (n <= 0) break
+                    total += n
+                    require(total <= MAX_WAV_BYTES) { "WAV file exceeds 64 MB safety limit." }
+                    out.write(buf, 0, n)
+                }
+                out.toByteArray()
+            } ?: error("Could not read selected WAV file.")
             val wav = WavCodec.readBytes(bytes)
             val maxSamples = wav.sampleRate * maxDecodeSeconds
             return@runCatching if (wav.samples.size > maxSamples) {
@@ -126,11 +139,14 @@ class AudioDecoder(private val context: Context) {
             var outputDone = false
             var actualSampleRate = sampleRate
             var actualChannels = channels
+            var emptyPolls = 0
 
             while (!outputDone && totalMonoSamples < maxSamples) {
+                var madeProgress = false
                 if (!inputDone) {
                     val inIndex = codec.dequeueInputBuffer(10_000L)
                     if (inIndex >= 0) {
+                        madeProgress = true
                         val inBuffer = codec.getInputBuffer(inIndex)
                         if (inBuffer != null) {
                             val read = extractor.readSampleData(inBuffer, 0)
@@ -152,6 +168,7 @@ class AudioDecoder(private val context: Context) {
                 val outIndex = codec.dequeueOutputBuffer(bufferInfo, 10_000L)
                 when {
                     outIndex >= 0 -> {
+                        madeProgress = true
                         val outBuffer = codec.getOutputBuffer(outIndex)
                         if (outBuffer != null && bufferInfo.size > 0) {
                             outBuffer.position(bufferInfo.offset)
@@ -176,10 +193,17 @@ class AudioDecoder(private val context: Context) {
                         }
                     }
                     outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                        madeProgress = true
                         val newFormat = codec.outputFormat
                         actualSampleRate = newFormat.getIntegerOrDefault(MediaFormat.KEY_SAMPLE_RATE, actualSampleRate)
                         actualChannels = newFormat.getIntegerOrDefault(MediaFormat.KEY_CHANNEL_COUNT, actualChannels).coerceAtLeast(1)
                     }
+                }
+                if (madeProgress) {
+                    emptyPolls = 0
+                } else {
+                    emptyPolls++
+                    check(emptyPolls <= MAX_EMPTY_POLLS) { "Audio decoder timed out on corrupted media." }
                 }
             }
 

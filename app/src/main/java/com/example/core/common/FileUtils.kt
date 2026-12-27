@@ -27,8 +27,9 @@ object FileUtils {
 
     fun isSafeFileName(name: String): Boolean {
         if (name.isBlank() || name.length > 128) return false
+        if (name == "." || name == ".." || name.startsWith('.')) return false
         if (name.contains('/') || name.contains('\\') || name.contains("..")) return false
-        if (name.contains('\u0000')) return false
+        if (name.any { it.code < 0x20 || it.code == 0x7F }) return false
         return true
     }
 

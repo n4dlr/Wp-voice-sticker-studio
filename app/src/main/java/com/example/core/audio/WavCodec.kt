@@ -41,7 +41,12 @@ object WavCodec {
         return outFile
     }
 
+    private const val MAX_WAV_FILE_BYTES = 64L * 1024L * 1024L
+
     fun read(file: File): PcmBuffer {
+        require(file.exists() && file.length() <= MAX_WAV_FILE_BYTES) {
+            "WAV file is missing or exceeds 64 MB safety limit."
+        }
         val bytes = FileInputStream(file).use { it.readBytes() }
         return readBytes(bytes)
     }
@@ -63,20 +68,21 @@ object WavCodec {
 
         while (offset + 8 <= bytes.size) {
             val chunkId = String(bytes, offset, 4, Charsets.US_ASCII)
-            val chunkSize = buf.getInt(offset + 4)
-            if (chunkSize < 0) break
+            val chunkSize = buf.getInt(offset + 4).toLong() and 0xFFFFFFFFL
             val contentStart = offset + 8
-            if (chunkId == "fmt " && chunkSize >= 16 && contentStart + 16 <= bytes.size) {
+            if (chunkId == "fmt " && chunkSize >= 16L && contentStart + 16 <= bytes.size) {
                 audioFormat = buf.getShort(contentStart).toInt() and 0xFFFF
                 channels = buf.getShort(contentStart + 2).toInt() and 0xFFFF
                 sampleRate = buf.getInt(contentStart + 4)
                 bitsPerSample = buf.getShort(contentStart + 14).toInt() and 0xFFFF
             } else if (chunkId == "data") {
                 dataOffset = contentStart
-                dataSize = minOf(chunkSize, bytes.size - contentStart)
+                dataSize = minOf(chunkSize, (bytes.size - contentStart).toLong()).toInt()
                 break
             }
-            offset = contentStart + chunkSize + (chunkSize and 1)
+            val next = contentStart.toLong() + chunkSize + (chunkSize and 1L)
+            if (next <= offset.toLong() || next > bytes.size.toLong()) break
+            offset = next.toInt()
         }
 
         val isPcm = audioFormat == 1
@@ -86,7 +92,7 @@ object WavCodec {
             (isPcm && bitsPerSample in setOf(8, 16, 24, 32)) ||
                 (isFloat && bitsPerSample == 32)
         ) { "Unsupported WAV bit depth ($bitsPerSample-bit)." }
-        require(channels >= 1 && sampleRate > 0 && dataOffset >= 0) { "Corrupted WAV structure." }
+        require(channels in 1..16 && sampleRate in 1..384_000 && dataOffset >= 0) { "Corrupted WAV structure." }
 
         val bytesPerSample = bitsPerSample / 8
         val frameSize = channels * bytesPerSample

@@ -18,9 +18,28 @@ data class WhatsAppEnvironmentInfo(
     val androidSdkInt: Int
 ) {
     val hasAnyWhatsApp: Boolean get() = isWhatsAppInstalled || isWhatsAppBusinessInstalled || canResolveStickerIntent
+    val isBelowRecommendedVersion: Boolean
+        get() {
+            val version = whatsAppVersionName ?: whatsAppBusinessVersionName ?: return false
+            return WhatsAppCompatibility.compareVersions(version, WhatsAppCompatibility.MIN_SOUND_STICKER_VERSION_NOTE) < 0
+        }
 }
 
 object WhatsAppCompatibility {
+
+    const val MIN_SOUND_STICKER_VERSION_NOTE = "2.25.9.78"
+
+    fun compareVersions(a: String, b: String): Int {
+        val partsA = a.split('.').mapNotNull { it.takeWhile(Char::isDigit).toIntOrNull() }
+        val partsB = b.split('.').mapNotNull { it.takeWhile(Char::isDigit).toIntOrNull() }
+        val maxLen = maxOf(partsA.size, partsB.size)
+        for (i in 0 until maxLen) {
+            val va = partsA.getOrElse(i) { 0 }
+            val vb = partsB.getOrElse(i) { 0 }
+            if (va != vb) return va.compareTo(vb)
+        }
+        return 0
+    }
 
     fun inspect(context: Context): WhatsAppEnvironmentInfo {
         val pm = context.packageManager

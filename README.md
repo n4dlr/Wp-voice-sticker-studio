@@ -11,7 +11,7 @@
 [![Android](https://img.shields.io/badge/Android-API_24--37-0E1116?style=for-the-badge&logo=android&logoColor=10D9A0)](https://developer.android.com)
 [![Offline First](https://img.shields.io/badge/Privacy-100%25_Offline-FF6B4A?style=for-the-badge&logo=shield&logoColor=white)](#privacy--security)
 [![WhatsApp](https://img.shields.io/badge/WhatsApp-Sound_Stickers_API-10D9A0?style=for-the-badge&logo=whatsapp&logoColor=0E1116)](COMPATIBILITY.md)
-[![Tests](https://img.shields.io/badge/Tests-16%2F16_Passing-10D9A0?style=for-the-badge&logo=junit5&logoColor=0E1116)](TESTING_GUIDE.md)
+[![Tests](https://img.shields.io/badge/Tests-59%2F59_Passing-10D9A0?style=for-the-badge&logo=junit5&logoColor=0E1116)](TESTING_GUIDE.md)
 
 <p>
   <a href="#-highlights">Highlights</a> •
@@ -271,10 +271,13 @@ app/src/main/java/com/example/
 ## ⚙️ Local Build & Testing
 
 ```bash
-# Run all unit & Robolectric tests (16 tests)
+# Run all unit & Robolectric tests (17 suites, 59 tests)
 ./gradlew :app:testDebugUnitTest
 
-# Build Debug APK
+# Run Android Lint (0 errors)
+./gradlew :app:lintDebug
+
+# Build Debug APK (~22.81 MB)
 ./gradlew :app:assembleDebug
 # Output: app/build/outputs/apk/debug/app-debug.apk
 ```
@@ -301,8 +304,10 @@ This repository ships with a ready-to-run CI/CD workflow at [`.github/workflows/
 
 ## 📚 Additional Documentation
 
-- [`COMPATIBILITY.md`](COMPATIBILITY.md) — Verified WhatsApp Sound Stickers API specification & platform limitations
-- [`TESTING_GUIDE.md`](TESTING_GUIDE.md) — Automated test coverage & Android 8–15+ manual QA checklist
+- [`COMPATIBILITY.md`](COMPATIBILITY.md) — Verified WhatsApp Sound Stickers API specification, version requirements & platform limitations
+- [`TESTING_GUIDE.md`](TESTING_GUIDE.md) — Automated test coverage (59 tests) & Android 8–15+ manual QA checklist
+- [`BUILD.md`](BUILD.md) — Build, lint, test, and signed release APK instructions
+- [`CHANGELOG.md`](CHANGELOG.md) — Production audit fixes, security hardening & reliability improvements
 
 ---
 

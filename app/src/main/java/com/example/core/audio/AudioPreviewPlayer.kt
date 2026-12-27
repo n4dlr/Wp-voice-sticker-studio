@@ -28,6 +28,7 @@ class AudioPreviewPlayer {
     val state: StateFlow<PlaybackState> = _state.asStateFlow()
 
     private val playingFlag = AtomicBoolean(false)
+    private val trackLock = Any()
     private var playJob: Job? = null
     private var activeTrack: AudioTrack? = null
 
@@ -71,9 +72,17 @@ class AudioPreviewPlayer {
             return
         }
 
+        if (track.state != AudioTrack.STATE_INITIALIZED) {
+            runCatching { track.release() }
+            onComplete()
+            return
+        }
+
         val clampedVol = volume.coerceIn(0f, 1f)
-        track.setVolume(clampedVol)
-        activeTrack = track
+        runCatching { track.setVolume(clampedVol) }
+        synchronized(trackLock) {
+            activeTrack = track
+        }
         playingFlag.set(true)
         val totalDuration = buffer.durationMs
         _state.value = PlaybackState(isPlaying = true, positionMs = 0L, durationMs = totalDuration)
@@ -97,9 +106,7 @@ class AudioPreviewPlayer {
                 }
             } finally {
                 playingFlag.set(false)
-                runCatching { track.stop() }
-                runCatching { track.release() }
-                if (activeTrack === track) activeTrack = null
+                releaseTrack(track)
                 _state.value = PlaybackState(isPlaying = false, positionMs = 0L, durationMs = totalDuration)
                 launch(Dispatchers.Main) { onComplete() }
             }
@@ -110,11 +117,20 @@ class AudioPreviewPlayer {
         playingFlag.set(false)
         playJob?.cancel()
         playJob = null
-        runCatching { activeTrack?.pause() }
-        runCatching { activeTrack?.flush() }
-        runCatching { activeTrack?.stop() }
-        runCatching { activeTrack?.release() }
-        activeTrack = null
+        releaseTrack(null)
         _state.value = _state.value.copy(isPlaying = false, positionMs = 0L)
+    }
+
+    private fun releaseTrack(expected: AudioTrack?) {
+        val toRelease = synchronized(trackLock) {
+            val current = activeTrack ?: return
+            if (expected != null && current !== expected) return
+            activeTrack = null
+            current
+        }
+        runCatching { toRelease.pause() }
+        runCatching { toRelease.flush() }
+        runCatching { toRelease.stop() }
+        runCatching { toRelease.release() }
     }
 }

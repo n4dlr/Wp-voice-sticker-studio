@@ -11,6 +11,7 @@ import java.io.File
  */
 object WidgetPlaybackController {
 
+    private val lock = Any()
     private var player: MediaPlayer? = null
 
     @Volatile
@@ -23,17 +24,22 @@ object WidgetPlaybackController {
         audioPath: String,
         onStateChanged: () -> Unit
     ) {
-        if (playingStickerId == stickerId && player != null) {
+        val shouldStopOnly = synchronized(lock) {
+            playingStickerId == stickerId && player != null
+        }
+        if (shouldStopOnly) {
             stop(onStateChanged)
             return
         }
+
         val file = File(audioPath)
-        if (!file.exists() || file.length() == 0L) {
+        if (!file.isFile || file.length() == 0L) {
             stop(onStateChanged)
             return
         }
 
         stopInternal()
+        var started = false
         runCatching {
             val mp = MediaPlayer().apply {
                 setAudioAttributes(
@@ -43,23 +49,44 @@ object WidgetPlaybackController {
                         .build()
                 )
                 setDataSource(file.absolutePath)
-                setOnCompletionListener {
-                    stopInternal()
-                    onStateChanged()
+                setOnCompletionListener { completed ->
+                    val released = synchronized(lock) {
+                        if (player === completed) {
+                            releaseUnlocked()
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    if (released) onStateChanged()
                 }
-                setOnErrorListener { _, _, _ ->
-                    stopInternal()
-                    onStateChanged()
+                setOnErrorListener { failed, _, _ ->
+                    val released = synchronized(lock) {
+                        if (player === failed) {
+                            releaseUnlocked()
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    if (released) onStateChanged()
                     true
                 }
                 prepare()
                 start()
             }
-            player = mp
-            playingStickerId = stickerId
-            onStateChanged()
+            synchronized(lock) {
+                releaseUnlocked()
+                player = mp
+                playingStickerId = stickerId
+            }
+            started = true
         }.onFailure {
             stopInternal()
+        }
+        if (started) {
+            onStateChanged()
+        } else {
             onStateChanged()
         }
     }
@@ -70,13 +97,22 @@ object WidgetPlaybackController {
     }
 
     private fun stopInternal() {
-        runCatching {
-            player?.let { mp ->
+        synchronized(lock) {
+            releaseUnlocked()
+        }
+    }
+
+    private fun releaseUnlocked() {
+        val mp = player
+        player = null
+        playingStickerId = null
+        if (mp != null) {
+            runCatching {
                 if (mp.isPlaying) mp.stop()
+            }
+            runCatching {
                 mp.release()
             }
         }
-        player = null
-        playingStickerId = null
     }
 }

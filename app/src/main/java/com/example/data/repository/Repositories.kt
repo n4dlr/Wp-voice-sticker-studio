@@ -20,7 +20,8 @@ import java.util.UUID
 class StickerRepository(
     private val stickerDao: StickerDao,
     private val packDao: StickerPackDao,
-    private val storage: MediaStorageManager
+    private val storage: MediaStorageManager,
+    private val audioClipDao: AudioClipDao? = null
 ) {
     val allStickers: Flow<List<Sticker>> =
         stickerDao.observeAll().map { list -> list.map { it.toDomain() } }
@@ -73,11 +74,34 @@ class StickerRepository(
 
     suspend fun delete(stickerId: String) {
         val existing = stickerDao.getById(stickerId) ?: return
+        val affectedPackIds = packDao.getPackIdsForSticker(stickerId)
         stickerDao.deleteById(stickerId)
-        storage.deleteQuietly(existing.previewPath)
-        storage.deleteQuietly(existing.whatsappWebpPath)
-        if (existing.sourceImagePath != existing.previewPath) {
-            storage.deleteQuietly(existing.sourceImagePath)
+        val now = System.currentTimeMillis()
+        affectedPackIds.forEach { packId ->
+            packDao.getById(packId)?.let { pack ->
+                packDao.update(
+                    pack.copy(
+                        imageDataVersion = pack.imageDataVersion + 1,
+                        updatedAt = now
+                    )
+                )
+            }
+        }
+        val imagePaths = listOf(existing.previewPath, existing.whatsappWebpPath, existing.sourceImagePath)
+            .filter { it.isNotBlank() }
+            .distinct()
+        for (path in imagePaths) {
+            if (stickerDao.countReferencingImagePath(path) == 0) {
+                storage.deleteQuietly(path)
+            }
+        }
+        val audioPath = existing.audioPath
+        if (!audioPath.isNullOrBlank()) {
+            val stillUsedBySticker = stickerDao.countReferencingAudioPath(audioPath) > 0
+            val stillUsedByClip = (audioClipDao?.countByFilePath(audioPath) ?: 0) > 0
+            if (!stillUsedBySticker && !stillUsedByClip) {
+                storage.deleteQuietly(audioPath)
+            }
         }
     }
 
@@ -190,10 +214,7 @@ class PackRepository(
     }
 
     suspend fun reorderStickers(packId: String, orderedStickerIds: List<String>) {
-        packDao.clearPackRefs(packId)
-        orderedStickerIds.forEachIndexed { index, stickerId ->
-            packDao.insertCrossRef(PackStickerCrossRef(packId, stickerId, index))
-        }
+        packDao.replacePackRefs(packId, orderedStickerIds)
         val existing = packDao.getById(packId) ?: return
         packDao.update(
             existing.copy(
@@ -201,6 +222,10 @@ class PackRepository(
                 updatedAt = System.currentTimeMillis()
             )
         )
+    }
+
+    suspend fun setTrayIconPath(packId: String, trayIconPath: String) {
+        packDao.updateTrayIconPath(packId, trayIconPath, System.currentTimeMillis())
     }
 
     suspend fun duplicatePack(packId: String): StickerPack? {
@@ -266,7 +291,8 @@ class PackRepository(
 
 class AudioRepository(
     private val audioClipDao: AudioClipDao,
-    private val storage: MediaStorageManager
+    private val storage: MediaStorageManager,
+    private val stickerDao: StickerDao? = null
 ) {
     val allClips: Flow<List<AudioClip>> =
         audioClipDao.observeAll().map { list -> list.map { it.toDomain() } }
@@ -282,6 +308,13 @@ class AudioRepository(
     suspend fun delete(clipId: String) {
         val existing = audioClipDao.getById(clipId) ?: return
         audioClipDao.deleteById(clipId)
-        storage.deleteQuietly(existing.filePath)
+        val path = existing.filePath
+        if (path.isNotBlank()) {
+            val stillUsedByClip = audioClipDao.countByFilePath(path) > 0
+            val stillUsedBySticker = (stickerDao?.countReferencingAudioPath(path) ?: 0) > 0
+            if (!stillUsedByClip && !stillUsedBySticker) {
+                storage.deleteQuietly(path)
+            }
+        }
     }
 }

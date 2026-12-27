@@ -55,20 +55,13 @@ class StickerContentProvider : ContentProvider() {
 
     override fun openAssetFile(uri: Uri, mode: String): AssetFileDescriptor? {
         if (uriMatcher.match(uri) != STICKERS_ASSET_CODE) return null
-        val segments = uri.pathSegments
-        if (segments.size < 3) throw FileNotFoundException("Invalid sticker asset URI: $uri")
-        val identifier = segments[segments.size - 2]
-        val fileName = segments[segments.size - 1]
-        if (!FileUtils.isSafeFileName(identifier) || !FileUtils.isSafeFileName(fileName)) {
-            throw SecurityException("Rejected unsafe sticker asset path.")
+        if (mode != "r" && mode != "rt") {
+            throw SecurityException("StickerContentProvider is strictly read-only.")
         }
-        val packsRoot = File(context?.filesDir ?: return null, "packs")
-        val rootPrefix = packsRoot.canonicalPath + File.separator
-        val assetFile = File(File(packsRoot, identifier), fileName)
-        if (!assetFile.exists() || !assetFile.isFile || assetFile.length() <= 0L ||
-            !assetFile.canonicalPath.startsWith(rootPrefix)
-        ) {
-            throw FileNotFoundException("Asset not found: $identifier/$fileName")
+        val assetFile = resolveSafeAssetFile(uri)
+            ?: throw FileNotFoundException("Asset not found for URI: $uri")
+        if (!assetFile.exists() || !assetFile.isFile || assetFile.length() <= 0L) {
+            throw FileNotFoundException("Asset not found: ${assetFile.name}")
         }
         val pfd = ParcelFileDescriptor.open(assetFile, ParcelFileDescriptor.MODE_READ_ONLY)
         return AssetFileDescriptor(pfd, 0L, assetFile.length())
@@ -81,17 +74,34 @@ class StickerContentProvider : ContentProvider() {
             METADATA_CODE_FOR_SINGLE_PACK -> "vnd.android.cursor.item/vnd.$authority.${WhatsAppSpec.METADATA_PATH}"
             STICKERS_CODE -> "vnd.android.cursor.dir/vnd.$authority.${WhatsAppSpec.STICKERS_PATH}"
             STICKERS_ASSET_CODE -> {
-                val ext = FileUtils.extractExtension(uri.lastPathSegment.orEmpty())
-                when (ext) {
-                    "webp" -> "image/webp"
-                    "png" -> "image/png"
-                    "opus" -> "audio/ogg"
-                    "m4a" -> "audio/mp4"
-                    else -> "application/octet-stream"
+                val file = runCatching { resolveSafeAssetFile(uri) }.getOrNull()
+                if (file != null && file.isFile && file.length() >= 8L) {
+                    detectMimeFromMagicBytes(file) ?: mimeFromExtension(uri.lastPathSegment.orEmpty())
+                } else {
+                    mimeFromExtension(uri.lastPathSegment.orEmpty())
                 }
             }
             else -> throw IllegalArgumentException("Unknown URI: $uri")
         }
+    }
+
+    private fun resolveSafeAssetFile(uri: Uri): File? {
+        val segments = uri.pathSegments
+        if (segments.size != 3 || segments[0] != WhatsAppSpec.STICKERS_ASSET_PATH) {
+            throw SecurityException("Invalid sticker asset URI structure.")
+        }
+        val identifier = segments[1]
+        val fileName = segments[2]
+        if (!FileUtils.isSafeFileName(identifier) || !FileUtils.isSafeFileName(fileName)) {
+            throw SecurityException("Rejected unsafe sticker asset path.")
+        }
+        val packsRoot = File(context?.filesDir ?: return null, "packs")
+        val rootPrefix = packsRoot.canonicalPath + File.separator
+        val assetFile = File(File(packsRoot, identifier), fileName)
+        if (!assetFile.canonicalPath.startsWith(rootPrefix)) {
+            throw SecurityException("Rejected path outside staged sticker packs.")
+        }
+        return assetFile
     }
 
     private fun getPackForAllStickerPacks(uri: Uri): Cursor {
@@ -133,7 +143,7 @@ class StickerContentProvider : ContentProvider() {
 
     private fun addPackRow(cursor: MatrixCursor, json: JSONObject) {
         cursor.addRow(
-            arrayOf(
+            arrayOf<Any>(
                 json.optString("identifier"),
                 json.optString("name"),
                 json.optString("publisher"),
@@ -208,11 +218,12 @@ class StickerContentProvider : ContentProvider() {
     private fun readAllStagedPackJson(): List<JSONObject> {
         val root = File(context?.filesDir ?: return emptyList(), "packs")
         if (!root.exists()) return emptyList()
+        val rootPrefix = root.canonicalPath + File.separator
         return root.listFiles()
-            ?.filter { it.isDirectory }
+            ?.filter { it.isDirectory && it.canonicalPath.startsWith(rootPrefix) }
             ?.mapNotNull { dir ->
                 val manifest = File(dir, "contents.json")
-                if (!manifest.exists()) null
+                if (!manifest.isFile || !manifest.canonicalPath.startsWith(rootPrefix)) null
                 else runCatching { JSONObject(manifest.readText()) }.getOrNull()
             }
             .orEmpty()
@@ -221,8 +232,9 @@ class StickerContentProvider : ContentProvider() {
     private fun readPackJson(identifier: String): JSONObject? {
         if (!FileUtils.isSafeFileName(identifier)) return null
         val root = File(context?.filesDir ?: return null, "packs")
+        val rootPrefix = root.canonicalPath + File.separator
         val manifest = File(File(root, identifier), "contents.json")
-        if (!manifest.exists()) return null
+        if (!manifest.isFile || !manifest.canonicalPath.startsWith(rootPrefix)) return null
         return runCatching { JSONObject(manifest.readText()) }.getOrNull()
     }
 
@@ -235,6 +247,48 @@ class StickerContentProvider : ContentProvider() {
         private const val METADATA_CODE_FOR_SINGLE_PACK = 2
         private const val STICKERS_CODE = 3
         private const val STICKERS_ASSET_CODE = 4
+
+        fun detectMimeFromMagicBytes(file: File): String? = runCatching {
+            val header = ByteArray(36)
+            val read = file.inputStream().use { it.read(header) }
+            if (read >= 12 &&
+                header[0] == 'R'.code.toByte() && header[1] == 'I'.code.toByte() &&
+                header[2] == 'F'.code.toByte() && header[3] == 'F'.code.toByte() &&
+                header[8] == 'W'.code.toByte() && header[9] == 'E'.code.toByte() &&
+                header[10] == 'B'.code.toByte() && header[11] == 'P'.code.toByte()
+            ) {
+                return "image/webp"
+            }
+            if (read >= 8 &&
+                (header[0].toInt() and 0xFF) == 0x89 &&
+                header[1] == 'P'.code.toByte() && header[2] == 'N'.code.toByte() && header[3] == 'G'.code.toByte() &&
+                (header[4].toInt() and 0xFF) == 0x0D && (header[5].toInt() and 0xFF) == 0x0A &&
+                (header[6].toInt() and 0xFF) == 0x1A && (header[7].toInt() and 0xFF) == 0x0A
+            ) {
+                return "image/png"
+            }
+            if (read >= 4 &&
+                header[0] == 'O'.code.toByte() && header[1] == 'g'.code.toByte() &&
+                header[2] == 'g'.code.toByte() && header[3] == 'S'.code.toByte()
+            ) {
+                return "audio/ogg"
+            }
+            if (read >= 8 &&
+                header[4] == 'f'.code.toByte() && header[5] == 't'.code.toByte() &&
+                header[6] == 'y'.code.toByte() && header[7] == 'p'.code.toByte()
+            ) {
+                return "audio/mp4"
+            }
+            null
+        }.getOrNull()
+
+        private fun mimeFromExtension(name: String): String = when (FileUtils.extractExtension(name)) {
+            "webp" -> "image/webp"
+            "png" -> "image/png"
+            "opus" -> "audio/ogg"
+            "m4a" -> "audio/mp4"
+            else -> "application/octet-stream"
+        }
 
         fun sanitizeEmojis(raw: List<String>): List<String> {
             val cleaned = raw

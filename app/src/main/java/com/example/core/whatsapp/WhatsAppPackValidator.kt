@@ -79,13 +79,23 @@ object WhatsAppPackValidator {
                     "Pack ID, name, and publisher are required."
                 )
             )
-        } else if (!FileUtils.isSafeFileName(input.identifier) || input.identifier.contains(' ')) {
-            issues.add(
-                ValidationIssue(
-                    ValidationIssueCode.INVALID_PACK_METADATA,
-                    "Pack ID '${input.identifier}' contains invalid characters."
+        } else {
+            if (!FileUtils.isSafeFileName(input.identifier) || input.identifier.contains(' ')) {
+                issues.add(
+                    ValidationIssue(
+                        ValidationIssueCode.INVALID_PACK_METADATA,
+                        "Pack ID '${input.identifier}' contains invalid characters."
+                    )
                 )
-            )
+            }
+            if (input.identifier.length > 128 || input.name.length > 128 || input.publisher.length > 128) {
+                issues.add(
+                    ValidationIssue(
+                        ValidationIssueCode.INVALID_PACK_METADATA,
+                        "Pack ID, name, and publisher must each be 128 characters or fewer."
+                    )
+                )
+            }
         }
 
         if (input.stickers.size < WhatsAppSpec.MIN_STICKERS_PER_PACK) {
@@ -129,6 +139,16 @@ object WhatsAppPackValidator {
                         "Tray icon is not a valid PNG or WebP image."
                     )
                 )
+            } else {
+                val trayDims = readImageDimensions(tray)
+                if (trayDims != null && (trayDims.first != WhatsAppSpec.TRAY_ICON_WIDTH_PX || trayDims.second != WhatsAppSpec.TRAY_ICON_HEIGHT_PX)) {
+                    issues.add(
+                        ValidationIssue(
+                            ValidationIssueCode.INVALID_STICKER_DIMENSIONS,
+                            "Tray icon must be ${WhatsAppSpec.TRAY_ICON_WIDTH_PX}×${WhatsAppSpec.TRAY_ICON_HEIGHT_PX} px (got ${trayDims.first}×${trayDims.second})."
+                        )
+                    )
+                }
             }
         }
 
@@ -142,7 +162,27 @@ object WhatsAppPackValidator {
             )
         }
 
+        val seenImages = mutableSetOf<String>()
+        val seenSounds = mutableSetOf<String>()
         for (sticker in input.stickers) {
+            if (sticker.fileName.isNotBlank() && !seenImages.add(sticker.fileName)) {
+                issues.add(
+                    ValidationIssue(
+                        ValidationIssueCode.INVALID_PACK_METADATA,
+                        "Duplicate sticker filename '${sticker.fileName}' in pack.",
+                        stickerName = sticker.name
+                    )
+                )
+            }
+            if (!sticker.soundFileName.isNullOrBlank() && !seenSounds.add(sticker.soundFileName)) {
+                issues.add(
+                    ValidationIssue(
+                        ValidationIssueCode.INVALID_SOUND_FILENAME,
+                        "Duplicate sound filename '${sticker.soundFileName}' in pack.",
+                        stickerName = sticker.name
+                    )
+                )
+            }
             issues.addAll(validateSticker(sticker))
         }
 
@@ -255,23 +295,48 @@ object WhatsAppPackValidator {
                         )
                     )
                 }
-                if (ext == "opus" && !OggOpusMuxer.isValidOggOpusFile(soundFile)) {
-                    issues.add(
-                        ValidationIssue(
-                            ValidationIssueCode.CORRUPTED_MEDIA_FILE,
-                            "Opus audio file does not have a valid Ogg/Opus header.",
-                            stickerName = sticker.name
+                if (ext == "opus") {
+                    if (!OggOpusMuxer.isValidOggOpusFile(soundFile)) {
+                        issues.add(
+                            ValidationIssue(
+                                ValidationIssueCode.CORRUPTED_MEDIA_FILE,
+                                "Opus audio file does not have a valid Ogg/Opus structure or CRC.",
+                                stickerName = sticker.name
+                            )
                         )
-                    )
+                    } else {
+                        val realDuration = OggOpusMuxer.readOggOpusDurationMs(soundFile)
+                        if (realDuration != null && realDuration > WhatsAppSpec.MAX_SOUND_DURATION_MS &&
+                            sticker.soundDurationMs <= WhatsAppSpec.MAX_SOUND_DURATION_MS
+                        ) {
+                            issues.add(
+                                ValidationIssue(
+                                    ValidationIssueCode.AUDIO_EXCEEDS_10_SECONDS,
+                                    "Actual Opus audio stream duration is ${TimeFormat.formatPrecise(realDuration)} (max 00:10.00).",
+                                    stickerName = sticker.name
+                                )
+                            )
+                        }
+                    }
                 }
-                if (ext == "m4a" && Mp4EdtsStripper.containsEdts(soundFile)) {
-                    issues.add(
-                        ValidationIssue(
-                            ValidationIssueCode.AUDIO_M4A_CONTAINS_EDTS,
-                            "M4A file contains a forbidden 'edts' edit list atom. Re-encode cleanly before importing.",
-                            stickerName = sticker.name
+                if (ext == "m4a") {
+                    if (!Mp4EdtsStripper.hasM4aMagicBytes(soundFile)) {
+                        issues.add(
+                            ValidationIssue(
+                                ValidationIssueCode.CORRUPTED_MEDIA_FILE,
+                                "M4A file does not contain a valid MP4 'ftyp' container header.",
+                                stickerName = sticker.name
+                            )
                         )
-                    )
+                    } else if (Mp4EdtsStripper.containsEdts(soundFile)) {
+                        issues.add(
+                            ValidationIssue(
+                                ValidationIssueCode.AUDIO_M4A_CONTAINS_EDTS,
+                                "M4A file contains a forbidden 'edts' edit list atom. Re-encode cleanly before importing.",
+                                stickerName = sticker.name
+                            )
+                        )
+                    }
                 }
                 if (soundFile.length() > WhatsAppSpec.RECOMMENDED_SOUND_FILE_BYTES) {
                     issues.add(
@@ -320,4 +385,51 @@ object WhatsAppPackValidator {
                 (h[7].toInt() and 0xFF) == 0x0A
         }.getOrDefault(false)
     }
+
+    /** Pure-Kotlin header dimension parser for PNG (IHDR) and WebP (VP8X/VP8/VP8L). */
+    internal fun readImageDimensions(file: File): Pair<Int, Int>? = runCatching {
+        if (!file.exists() || file.length() < 24L) return null
+        val h = ByteArray(30)
+        val read = file.inputStream().use { it.read(h) }
+        if (read >= 24 &&
+            (h[0].toInt() and 0xFF) == 0x89 && h[1] == 'P'.code.toByte() &&
+            h[2] == 'N'.code.toByte() && h[3] == 'G'.code.toByte() &&
+            h[12] == 'I'.code.toByte() && h[13] == 'H'.code.toByte() &&
+            h[14] == 'D'.code.toByte() && h[15] == 'R'.code.toByte()
+        ) {
+            val w = ((h[16].toInt() and 0xFF) shl 24) or ((h[17].toInt() and 0xFF) shl 16) or
+                ((h[18].toInt() and 0xFF) shl 8) or (h[19].toInt() and 0xFF)
+            val ht = ((h[20].toInt() and 0xFF) shl 24) or ((h[21].toInt() and 0xFF) shl 16) or
+                ((h[22].toInt() and 0xFF) shl 8) or (h[23].toInt() and 0xFF)
+            return if (w > 0 && ht > 0) w to ht else null
+        }
+        if (read >= 30 &&
+            h[0] == 'R'.code.toByte() && h[1] == 'I'.code.toByte() &&
+            h[2] == 'F'.code.toByte() && h[3] == 'F'.code.toByte() &&
+            h[8] == 'W'.code.toByte() && h[9] == 'E'.code.toByte() &&
+            h[10] == 'B'.code.toByte() && h[11] == 'P'.code.toByte()
+        ) {
+            val chunk = String(h, 12, 4, Charsets.US_ASCII)
+            when (chunk) {
+                "VP8X" -> {
+                    val w = 1 + ((h[24].toInt() and 0xFF) or ((h[25].toInt() and 0xFF) shl 8) or ((h[26].toInt() and 0xFF) shl 16))
+                    val ht = 1 + ((h[27].toInt() and 0xFF) or ((h[28].toInt() and 0xFF) shl 8) or ((h[29].toInt() and 0xFF) shl 16))
+                    return if (w > 0 && ht > 0) w to ht else null
+                }
+                "VP8L" -> {
+                    val bits = (h[21].toInt() and 0xFF) or ((h[22].toInt() and 0xFF) shl 8) or
+                        ((h[23].toInt() and 0xFF) shl 16) or ((h[24].toInt() and 0xFF) shl 24)
+                    val w = (bits and 0x3FFF) + 1
+                    val ht = ((bits ushr 14) and 0x3FFF) + 1
+                    return if (w > 0 && ht > 0) w to ht else null
+                }
+                "VP8 " -> {
+                    val w = ((h[26].toInt() and 0xFF) or ((h[27].toInt() and 0xFF) shl 8)) and 0x3FFF
+                    val ht = ((h[28].toInt() and 0xFF) or ((h[29].toInt() and 0xFF) shl 8)) and 0x3FFF
+                    return if (w > 0 && ht > 0) w to ht else null
+                }
+            }
+        }
+        null
+    }.getOrNull()
 }

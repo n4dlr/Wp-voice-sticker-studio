@@ -47,12 +47,10 @@ object AudioEncoder {
         }
 
         val bitrates = intArrayOf(32_000, 24_000, 16_000)
-        var usedFormat = preferredFormat
         var note: String? = null
 
         val tryOpus = preferredFormat == ExportAudioFormat.OPUS && OggOpusMuxer.isDeviceOpusEncoderAvailable()
         if (preferredFormat == ExportAudioFormat.OPUS && !tryOpus) {
-            usedFormat = ExportAudioFormat.M4A
             note = "Opus encoder unavailable on this device; exported clean AAC (.m4a) with no edts edit list."
         }
 
@@ -70,10 +68,11 @@ object AudioEncoder {
                             sizeBytes = file.length(),
                             bitrateBps = bps
                         )
+                    } else {
+                        file.delete()
                     }
                 } else {
                     target.delete()
-                    usedFormat = ExportAudioFormat.M4A
                     note = "Opus encoding fell back to clean AAC (.m4a) on this device."
                     break
                 }
@@ -93,6 +92,8 @@ object AudioEncoder {
                     bitrateBps = bps,
                     fallbackNote = note
                 )
+            } else {
+                file.delete()
             }
         }
         error("Encoded audio exceeded WhatsApp's 256 KB maximum file size even at 16 kbps.")

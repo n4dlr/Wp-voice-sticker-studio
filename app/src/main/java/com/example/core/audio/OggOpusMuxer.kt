@@ -10,18 +10,25 @@ import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
+import kotlin.random.Random
+
 /**
  * Encodes mono 48 kHz PCM into WhatsApp-recommended Ogg/Opus (`.opus`) using Android MediaCodec
  * when an Opus hardware/software encoder is available (typically API 29+).
- * Writes valid OpusHead, OpusTags, and continuous-granule Ogg pages with CRC-32.
+ * Writes RFC 7845 / RFC 3533 compliant OpusHead, OpusTags, continuation pages (<=255 segments/page),
+ * continuous-granule timestamps, EOS end-trimming, and Ogg CRC-32 checksums.
  */
 object OggOpusMuxer {
 
-    private const val OGG_HEADER_BOS: Int = 0x02
-    private const val OGG_HEADER_EOS: Int = 0x04
-    private const val OPUS_SAMPLE_RATE = 48_000
-    private const val FRAME_SAMPLES_20MS = 960 // 20ms @ 48 kHz
-    private const val PRE_SKIP = 312
+    internal const val OGG_HEADER_CONT: Int = 0x01
+    internal const val OGG_HEADER_BOS: Int = 0x02
+    internal const val OGG_HEADER_EOS: Int = 0x04
+    internal const val OPUS_SAMPLE_RATE = 48_000
+    internal const val FRAME_SAMPLES_20MS = 960 // 20ms @ 48 kHz
+    internal const val DEFAULT_PRE_SKIP = 312
+    private const val MAX_PAGE_SEGMENTS = 255
+    private const val MAX_EMPTY_POLLS = 500
+    private const val MAX_AUDIO_DURATION_MS = 10_000L
 
     fun isDeviceOpusEncoderAvailable(): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
@@ -38,6 +45,9 @@ object OggOpusMuxer {
             "Opus encoding requires Android 10 (API 29) or newer."
         }
         require(!buffer.isEmpty) { "Cannot encode empty audio buffer." }
+        require(buffer.durationMs <= MAX_AUDIO_DURATION_MS) {
+            "Audio exceeds 10 seconds (${buffer.durationMs} ms)."
+        }
 
         val pcm48k = if (buffer.sampleRate == OPUS_SAMPLE_RATE) {
             buffer
@@ -52,6 +62,7 @@ object OggOpusMuxer {
 
         val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_OPUS)
         val packets = mutableListOf<ByteArray>()
+        var preSkip = DEFAULT_PRE_SKIP
 
         try {
             codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
@@ -66,11 +77,14 @@ object OggOpusMuxer {
             var inputDone = false
             var outputDone = false
             var ptsUs = 0L
+            var emptyPolls = 0
 
             while (!outputDone) {
+                var madeProgress = false
                 if (!inputDone) {
                     val inIdx = codec.dequeueInputBuffer(10_000L)
                     if (inIdx >= 0) {
+                        madeProgress = true
                         val inBuf = codec.getInputBuffer(inIdx)
                         if (inBuf != null) {
                             inBuf.clear()
@@ -91,19 +105,39 @@ object OggOpusMuxer {
                 }
 
                 val outIdx = codec.dequeueOutputBuffer(info, 10_000L)
-                if (outIdx >= 0) {
-                    val outBuf = codec.getOutputBuffer(outIdx)
-                    val isConfig = (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
-                    if (outBuf != null && info.size > 0 && !isConfig) {
-                        val packet = ByteArray(info.size)
-                        outBuf.position(info.offset)
-                        outBuf.get(packet)
-                        packets.add(packet)
+                when {
+                    outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                        madeProgress = true
+                        codec.outputFormat.getByteBuffer("csd-1")?.let { csd1 ->
+                            val copy = csd1.duplicate().order(ByteOrder.LITTLE_ENDIAN)
+                            if (copy.remaining() >= 8) {
+                                val ns = copy.long
+                                val derived = ((ns * OPUS_SAMPLE_RATE.toLong()) / 1_000_000_000L).toInt()
+                                if (derived in 0..65_535) preSkip = derived
+                            }
+                        }
                     }
-                    codec.releaseOutputBuffer(outIdx, false)
-                    if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
-                        outputDone = true
+                    outIdx >= 0 -> {
+                        madeProgress = true
+                        val outBuf = codec.getOutputBuffer(outIdx)
+                        val isConfig = (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
+                        if (outBuf != null && info.size > 0 && !isConfig) {
+                            val packet = ByteArray(info.size)
+                            outBuf.position(info.offset)
+                            outBuf.get(packet)
+                            packets.add(packet)
+                        }
+                        codec.releaseOutputBuffer(outIdx, false)
+                        if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                            outputDone = true
+                        }
                     }
+                }
+                if (madeProgress) {
+                    emptyPolls = 0
+                } else {
+                    emptyPolls++
+                    check(emptyPolls <= MAX_EMPTY_POLLS) { "Opus encoder timed out before finishing." }
                 }
             }
         } finally {
@@ -113,33 +147,143 @@ object OggOpusMuxer {
 
         require(packets.isNotEmpty()) { "Opus encoder produced no audio packets." }
         outFile.parentFile?.mkdirs()
-        writeOggOpus(outFile, packets, serial = 0x56535331)
+        writeOggOpus(
+            outFile = outFile,
+            packets = packets,
+            serial = Random.nextInt(),
+            preSkip = preSkip,
+            totalSamples48k = pcm48k.samples.size.toLong()
+        )
         outFile
     }
 
-    private fun writeOggOpus(outFile: File, packets: List<ByteArray>, serial: Int) {
+    internal fun writeOggOpus(
+        outFile: File,
+        packets: List<ByteArray>,
+        serial: Int = Random.nextInt(),
+        preSkip: Int = DEFAULT_PRE_SKIP,
+        channels: Int = 1,
+        totalSamples48k: Long = -1L
+    ) {
+        require(packets.isNotEmpty()) { "Cannot write Ogg/Opus without packets." }
+        val safePreSkip = preSkip.coerceIn(0, 65_535)
+        val safeChannels = channels.coerceIn(1, 2)
+        val maxEndGranule = if (totalSamples48k >= 0L) safePreSkip.toLong() + totalSamples48k else Long.MAX_VALUE
+
         FileOutputStream(outFile).use { fos ->
             var pageSeq = 0
             // Page 0: OpusHead (BOS)
-            fos.write(buildOggPage(buildOpusHead(channels = 1, preSkip = PRE_SKIP), 0L, serial, pageSeq++, OGG_HEADER_BOS))
+            fos.write(
+                buildOggPageFromSegments(
+                    lacingBytes = encodePacketLacing(buildOpusHead(safeChannels, safePreSkip).size),
+                    bodyBytes = buildOpusHead(safeChannels, safePreSkip),
+                    granule = 0L,
+                    serial = serial,
+                    seq = pageSeq++,
+                    flags = OGG_HEADER_BOS
+                )
+            )
             // Page 1: OpusTags
-            fos.write(buildOggPage(buildOpusTags("VoiceStickerStudio"), 0L, serial, pageSeq++, 0))
+            val tags = buildOpusTags("VoiceStickerStudio")
+            fos.write(
+                buildOggPageFromSegments(
+                    lacingBytes = encodePacketLacing(tags.size),
+                    bodyBytes = tags,
+                    granule = 0L,
+                    serial = serial,
+                    seq = pageSeq++,
+                    flags = 0
+                )
+            )
 
-            // Audio packets grouped into Ogg pages (exact RFC 7845 48 kHz granule positions)
-            var granule = PRE_SKIP.toLong()
-            val maxPacketsPerPage = 25
-            var index = 0
-            while (index < packets.size) {
-                val end = minOf(index + maxPacketsPerPage, packets.size)
-                val pagePackets = packets.subList(index, end)
-                for (pkt in pagePackets) {
-                    granule += computeOpusPacketDurationSamples(pkt).toLong()
+            // Audio packets strictly paginated so page_segments <= 255 (RFC 3533)
+            var granule = safePreSkip.toLong()
+            val pageLacing = ByteArrayOutputStream()
+            val pageBody = ByteArrayOutputStream()
+            var pageHasCompletedPacket = false
+            var pageIsContinuation = false
+
+            fun flushPage(isFinalPage: Boolean) {
+                if (pageLacing.size() == 0) return
+                val flags = (if (pageIsContinuation) OGG_HEADER_CONT else 0) or
+                    (if (isFinalPage) OGG_HEADER_EOS else 0)
+                val pageGranule = when {
+                    isFinalPage -> minOf(granule, maxEndGranule)
+                    pageHasCompletedPacket -> granule
+                    else -> -1L
                 }
-                val flags = if (end == packets.size) OGG_HEADER_EOS else 0
-                fos.write(buildOggPageMulti(pagePackets, granule, serial, pageSeq++, flags))
-                index = end
+                fos.write(
+                    buildOggPageFromSegments(
+                        lacingBytes = pageLacing.toByteArray(),
+                        bodyBytes = pageBody.toByteArray(),
+                        granule = pageGranule,
+                        serial = serial,
+                        seq = pageSeq++,
+                        flags = flags
+                    )
+                )
+                pageLacing.reset()
+                pageBody.reset()
+                pageHasCompletedPacket = false
+                pageIsContinuation = false
+            }
+
+            for (pIdx in packets.indices) {
+                val pkt = packets[pIdx]
+                val isLastPacket = pIdx == packets.lastIndex
+                val pktLacing = encodePacketLacing(pkt.size)
+
+                // If adding this packet would exceed 255 segments and the page already has data, flush first
+                if (pageLacing.size() > 0 && pageLacing.size() + pktLacing.size > MAX_PAGE_SEGMENTS) {
+                    flushPage(isFinalPage = false)
+                }
+
+                // Write packet across 1+ pages if it alone requires > 255 lacing segments
+                var offset = 0
+                var segIdx = 0
+                while (segIdx < pktLacing.size) {
+                    val room = MAX_PAGE_SEGMENTS - pageLacing.size()
+                    if (room <= 0) {
+                        flushPage(isFinalPage = false)
+                        pageIsContinuation = true
+                        continue
+                    }
+                    val takeSegs = minOf(room, pktLacing.size - segIdx)
+                    for (s in 0 until takeSegs) {
+                        val segLen = pktLacing[segIdx + s].toInt() and 0xFF
+                        pageLacing.write(segLen)
+                        if (segLen > 0) {
+                            pageBody.write(pkt, offset, segLen)
+                            offset += segLen
+                        }
+                    }
+                    segIdx += takeSegs
+                    if (segIdx < pktLacing.size) {
+                        // Packet continues onto the next Ogg page
+                        flushPage(isFinalPage = false)
+                        pageIsContinuation = true
+                    } else {
+                        granule += computeOpusPacketDurationSamples(pkt).toLong()
+                        pageHasCompletedPacket = true
+                        if (isLastPacket) {
+                            flushPage(isFinalPage = true)
+                        }
+                    }
+                }
             }
         }
+    }
+
+    internal fun encodePacketLacing(packetSize: Int): ByteArray {
+        require(packetSize >= 0) { "Packet size cannot be negative." }
+        val lacing = ByteArrayOutputStream()
+        var remaining = packetSize
+        while (remaining >= 255) {
+            lacing.write(255)
+            remaining -= 255
+        }
+        lacing.write(remaining)
+        return lacing.toByteArray()
     }
 
     /**
@@ -174,22 +318,123 @@ object OggOpusMuxer {
         return frameSamples * frameCount
     }
 
-    /** Quick magic-byte check confirming an `.opus` file is a real Ogg/Opus container. */
+    data class OggPageHeader(
+        val offset: Int,
+        val flags: Int,
+        val granulePosition: Long,
+        val serial: Int,
+        val sequenceNumber: Int,
+        val crc: Int,
+        val segmentCount: Int,
+        val headerSize: Int,
+        val bodySize: Int,
+        val nextOffset: Int
+    )
+
+    internal fun parseOggPages(bytes: ByteArray): List<OggPageHeader>? {
+        val pages = mutableListOf<OggPageHeader>()
+        var offset = 0
+        while (offset < bytes.size) {
+            if (offset + 27 > bytes.size) return null
+            if (bytes[offset] != 'O'.code.toByte() ||
+                bytes[offset + 1] != 'g'.code.toByte() ||
+                bytes[offset + 2] != 'g'.code.toByte() ||
+                bytes[offset + 3] != 'S'.code.toByte()
+            ) {
+                return null
+            }
+            if ((bytes[offset + 4].toInt() and 0xFF) != 0) return null
+            val hdr = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+            val flags = bytes[offset + 5].toInt() and 0xFF
+            val granule = hdr.getLong(offset + 6)
+            val serial = hdr.getInt(offset + 14)
+            val seq = hdr.getInt(offset + 18)
+            val storedCrc = hdr.getInt(offset + 22)
+            val segCount = bytes[offset + 26].toInt() and 0xFF
+            val headerSize = 27 + segCount
+            if (offset + headerSize > bytes.size) return null
+            var bodySize = 0
+            for (i in 0 until segCount) {
+                bodySize += bytes[offset + 27 + i].toInt() and 0xFF
+            }
+            val nextOffset = offset + headerSize + bodySize
+            if (nextOffset > bytes.size) return null
+
+            // Verify CRC-32 with CRC field zeroed
+            val pageCopy = bytes.copyOfRange(offset, nextOffset)
+            pageCopy[22] = 0
+            pageCopy[23] = 0
+            pageCopy[24] = 0
+            pageCopy[25] = 0
+            val computedCrc = computeOggCrc32(pageCopy)
+            if (computedCrc != storedCrc) return null
+
+            pages.add(
+                OggPageHeader(
+                    offset = offset,
+                    flags = flags,
+                    granulePosition = granule,
+                    serial = serial,
+                    sequenceNumber = seq,
+                    crc = storedCrc,
+                    segmentCount = segCount,
+                    headerSize = headerSize,
+                    bodySize = bodySize,
+                    nextOffset = nextOffset
+                )
+            )
+            offset = nextOffset
+        }
+        return pages
+    }
+
+    /**
+     * Validates an Ogg/Opus file strictly: capture pattern, page CRCs, BOS OpusHead (v1, 1-2 ch),
+     * and OpusTags page present.
+     */
     fun isValidOggOpusFile(file: File): Boolean {
-        if (!file.exists() || file.length() < 47L) return false
+        if (!file.exists() || file.length() < 47L || file.length() > 8L * 1024L * 1024L) return false
         return runCatching {
-            val header = ByteArray(minOf(128, file.length().toInt()))
-            file.inputStream().use { it.read(header) }
-            val startsWithOggS = header[0] == 'O'.code.toByte() &&
-                header[1] == 'g'.code.toByte() &&
-                header[2] == 'g'.code.toByte() &&
-                header[3] == 'S'.code.toByte()
-            val text = String(header, Charsets.ISO_8859_1)
-            startsWithOggS && text.contains("OpusHead")
+            val bytes = file.readBytes()
+            val pages = parseOggPages(bytes) ?: return false
+            if (pages.size < 2) return false
+            val p0 = pages[0]
+            if ((p0.flags and OGG_HEADER_BOS) == 0 || p0.bodySize < 19) return false
+            val p0Body = p0.offset + p0.headerSize
+            val headMagic = String(bytes, p0Body, 8, Charsets.US_ASCII)
+            val version = bytes[p0Body + 8].toInt() and 0xFF
+            val channels = bytes[p0Body + 9].toInt() and 0xFF
+            if (headMagic != "OpusHead" || version != 1 || channels !in 1..2) return false
+
+            val p1 = pages[1]
+            if (p1.bodySize < 8) return false
+            val p1Body = p1.offset + p1.headerSize
+            val tagsMagic = String(bytes, p1Body, 8, Charsets.US_ASCII)
+            tagsMagic == "OpusTags"
         }.getOrDefault(false)
     }
 
-    private fun buildOpusHead(channels: Int, preSkip: Int): ByteArray {
+    /**
+     * Reads the real playback duration (in ms) from an Ogg/Opus file using RFC 7845 granule math:
+     * `(finalGranule - preSkip) * 1000 / 48000`. Returns null if the container is invalid.
+     */
+    fun readOggOpusDurationMs(file: File): Long? {
+        if (!file.exists() || file.length() < 47L || file.length() > 8L * 1024L * 1024L) return null
+        return runCatching {
+            val bytes = file.readBytes()
+            val pages = parseOggPages(bytes) ?: return null
+            if (pages.size < 3) return null
+            val p0 = pages[0]
+            if ((p0.flags and OGG_HEADER_BOS) == 0 || p0.bodySize < 19) return null
+            val p0Body = p0.offset + p0.headerSize
+            if (String(bytes, p0Body, 8, Charsets.US_ASCII) != "OpusHead") return null
+            val preSkip = ByteBuffer.wrap(bytes, p0Body + 10, 2).order(ByteOrder.LITTLE_ENDIAN).short.toInt() and 0xFFFF
+            val lastGranule = pages.lastOrNull { it.granulePosition >= 0L }?.granulePosition ?: return null
+            ((lastGranule - preSkip.toLong()).coerceAtLeast(0L) * 1000L) / OPUS_SAMPLE_RATE.toLong()
+        }.getOrNull()
+    }
+
+    internal fun buildOpusHead(channels: Int, preSkip: Int): ByteArray {
         return ByteBuffer.allocate(19).order(ByteOrder.LITTLE_ENDIAN).apply {
             put("OpusHead".toByteArray(Charsets.US_ASCII))
             put(1) // Version
@@ -201,7 +446,7 @@ object OggOpusMuxer {
         }.array()
     }
 
-    private fun buildOpusTags(vendor: String): ByteArray {
+    internal fun buildOpusTags(vendor: String): ByteArray {
         val vendorBytes = vendor.toByteArray(Charsets.UTF_8)
         return ByteBuffer.allocate(8 + 4 + vendorBytes.size + 4).order(ByteOrder.LITTLE_ENDIAN).apply {
             put("OpusTags".toByteArray(Charsets.US_ASCII))
@@ -211,30 +456,17 @@ object OggOpusMuxer {
         }.array()
     }
 
-    private fun buildOggPage(packet: ByteArray, granule: Long, serial: Int, seq: Int, flags: Int): ByteArray {
-        return buildOggPageMulti(listOf(packet), granule, serial, seq, flags)
-    }
-
-    private fun buildOggPageMulti(
-        packets: List<ByteArray>,
+    private fun buildOggPageFromSegments(
+        lacingBytes: ByteArray,
+        bodyBytes: ByteArray,
         granule: Long,
         serial: Int,
         seq: Int,
         flags: Int
     ): ByteArray {
-        val lacing = ByteArrayOutputStream()
-        val body = ByteArrayOutputStream()
-        for (pkt in packets) {
-            var remaining = pkt.size
-            while (remaining >= 255) {
-                lacing.write(255)
-                remaining -= 255
-            }
-            lacing.write(remaining)
-            body.write(pkt)
+        require(lacingBytes.size <= MAX_PAGE_SEGMENTS) {
+            "Ogg page segment count ${lacingBytes.size} exceeds RFC 3533 limit of 255."
         }
-        val lacingBytes = lacing.toByteArray()
-        val bodyBytes = body.toByteArray()
         val pageSize = 27 + lacingBytes.size + bodyBytes.size
         val page = ByteBuffer.allocate(pageSize).order(ByteOrder.LITTLE_ENDIAN).apply {
             put("OggS".toByteArray(Charsets.US_ASCII))

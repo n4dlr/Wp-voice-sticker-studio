@@ -69,9 +69,6 @@
             android:exported="true">
             <intent-filter>
                 <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
-                <action android:name="com.example.widget.ACTION_PLAY_STICKER" />
-                <action android:name="com.example.widget.ACTION_STOP_AUDIO" />
-                <action android:name="com.example.widget.ACTION_REFRESH" />
             </intent-filter>
             <meta-data
                 android:name="android.appwidget.provider"

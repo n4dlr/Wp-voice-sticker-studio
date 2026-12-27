@@ -11,10 +11,24 @@ import java.nio.ByteOrder
  */
 object Mp4EdtsStripper {
 
+    private const val MAX_INSPECT_BYTES = 32L * 1024L * 1024L
+
     data class BoxInfo(val type: String, val start: Int, val size: Int, val headerSize: Int)
 
+    fun hasM4aMagicBytes(file: File): Boolean {
+        if (!file.exists() || file.length() < 12L) return false
+        return runCatching {
+            val h = ByteArray(12)
+            file.inputStream().use { if (it.read(h) < 12) return false }
+            h[4] == 'f'.code.toByte() &&
+                h[5] == 't'.code.toByte() &&
+                h[6] == 'y'.code.toByte() &&
+                h[7] == 'p'.code.toByte()
+        }.getOrDefault(false)
+    }
+
     fun containsEdts(file: File): Boolean {
-        if (!file.exists() || file.length() < 8L) return false
+        if (!file.exists() || file.length() < 8L || file.length() > MAX_INSPECT_BYTES) return false
         return containsEdts(file.readBytes())
     }
 
@@ -42,7 +56,7 @@ object Mp4EdtsStripper {
      * `stco`/`co64` chunk offsets if `moov` appears before `mdat`.
      */
     fun stripEdtsInPlace(file: File): Boolean {
-        if (!file.exists() || file.length() < 16L) return false
+        if (!file.exists() || file.length() < 16L || file.length() > MAX_INSPECT_BYTES) return false
         val original = file.readBytes()
         if (!containsEdts(original)) return false
         val result = stripEdts(original)
@@ -122,19 +136,21 @@ object Mp4EdtsStripper {
             val contentStart = box.start + box.headerSize
             val boxEnd = box.start + box.size
             if (box.type == "stco" && contentStart + 8 <= boxEnd) {
-                val entryCount = buf.getInt(contentStart + 4)
+                val entryCount = buf.getInt(contentStart + 4).coerceAtLeast(0)
+                val maxEntries = ((boxEnd - (contentStart + 8)) / 4).coerceAtLeast(0)
+                val safeCount = minOf(entryCount, maxEntries)
                 var pos = contentStart + 8
-                for (i in 0 until entryCount) {
-                    if (pos + 4 > boxEnd) break
+                for (i in 0 until safeCount) {
                     val oldOffset = buf.getInt(pos)
                     buf.putInt(pos, (oldOffset + delta).coerceAtLeast(0))
                     pos += 4
                 }
             } else if (box.type == "co64" && contentStart + 8 <= boxEnd) {
-                val entryCount = buf.getInt(contentStart + 4)
+                val entryCount = buf.getInt(contentStart + 4).coerceAtLeast(0)
+                val maxEntries = ((boxEnd - (contentStart + 8)) / 8).coerceAtLeast(0)
+                val safeCount = minOf(entryCount, maxEntries)
                 var pos = contentStart + 8
-                for (i in 0 until entryCount) {
-                    if (pos + 8 > boxEnd) break
+                for (i in 0 until safeCount) {
                     val oldOffset = buf.getLong(pos)
                     buf.putLong(pos, (oldOffset + delta).coerceAtLeast(0L))
                     pos += 8
@@ -172,7 +188,7 @@ object Mp4EdtsStripper {
             }
             else -> size32
         }
-        if (fullSize < headerSize || offset + fullSize > limit) return null
+        if (fullSize < headerSize || fullSize > (limit - offset).toLong()) return null
         return BoxInfo(type = type, start = offset, size = fullSize.toInt(), headerSize = headerSize)
     }
 

@@ -236,14 +236,19 @@ class EditorViewModel(
             _uiState.value = _uiState.value.copy(isBusy = true, errorMessage = null, statusMessage = null)
             val ext = storage.resolveExtension(uri, "png")
             val isVideo = ext in setOf("mp4", "mov", "mkv", "webm")
+            val isGif = ext.equals("gif", ignoreCase = true)
             runCatching {
                 withContext(Dispatchers.IO) {
                     val bitmap = if (isVideo) {
                         VideoFrameExtractor.extractPosterFrame(context, uri).getOrThrow()
                     } else {
-                        val dest = storage.createSourceImageFile("src", ext)
-                        storage.copyUriToFile(uri, dest).getOrThrow()
-                        StickerImageProcessor.decodeSampled(dest, 1024).getOrThrow()
+                        val dest = storage.createSourceImageFile("src_tmp", ext)
+                        try {
+                            storage.copyUriToFile(uri, dest).getOrThrow()
+                            StickerImageProcessor.decodeSampled(dest, 1024).getOrThrow()
+                        } finally {
+                            dest.delete()
+                        }
                     }
                     val savedSrc = storage.createSourceImageFile("src", "png")
                     StickerImageProcessor.savePng(bitmap, savedSrc).getOrThrow()
@@ -261,21 +266,23 @@ class EditorViewModel(
                     sourceImagePath = path,
                     sourceBitmap = bmp,
                     isBusy = false,
-                    statusMessage = if (isVideo && extractedPcm != null) {
-                        "Video frame & audio track imported!"
-                    } else if (isVideo) {
-                        "Video frame imported (no audio track found)."
-                    } else {
-                        "Visual imported."
+                    statusMessage = when {
+                        isVideo && extractedPcm != null -> "Video poster frame & audio track imported (static sticker mode)."
+                        isVideo -> "Video poster frame imported (static sticker mode; no audio track found)."
+                        isGif -> "GIF imported as static first frame (static audio sticker mode)."
+                        else -> "Visual imported."
                     }
                 )
                 if (extractedPcm != null) {
                     val peaks = AudioProcessor.extractWaveformPeaks(extractedPcm, 72).toList()
                     val endMs = extractedPcm.durationMs.coerceAtMost(TimeFormat.MAX_AUDIO_DURATION_MS)
+                    val report = AudioProcessor.analyzeLoudness(extractedPcm, _uiState.value.audioParams.normalizationTarget)
                     nextState = nextState.copy(
                         rawAudioBuffer = extractedPcm,
                         audioLabel = "Extracted from video",
                         waveformPeaks = peaks,
+                        loudnessReport = report,
+                        peakDbfsLabel = report.peakLabel,
                         audioParams = AudioEditParams(trimStartMs = 0L, trimEndMs = endMs)
                     )
                 }
@@ -411,11 +418,14 @@ class EditorViewModel(
             }
             pushUndo()
             val peaks = AudioProcessor.extractWaveformPeaks(pcm, 72).toList()
+            val report = AudioProcessor.analyzeLoudness(pcm, _uiState.value.audioParams.normalizationTarget)
             _uiState.value = _uiState.value.copy(
                 audioClipId = clip.id,
                 audioLabel = clip.name,
                 rawAudioBuffer = pcm,
                 waveformPeaks = peaks,
+                loudnessReport = report,
+                peakDbfsLabel = report.peakLabel,
                 audioParams = AudioEditParams(
                     trimStartMs = clip.trimStartMs.coerceIn(0L, pcm.durationMs),
                     trimEndMs = clip.trimEndMs.coerceIn(0L, pcm.durationMs)
@@ -947,6 +957,8 @@ class EditorViewModel(
                             savedAudioPath = wavFile.absolutePath
                             savedAudioDurationMs = rawPcm.durationMs
                             savedAudioExt = "wav"
+                        } else if (processedPcm.durationMs > TimeFormat.MAX_AUDIO_DURATION_MS) {
+                            error("Processed audio exceeds 10.00 seconds (${TimeFormat.formatPrecise(processedPcm.durationMs)}). Trim it before saving.")
                         }
                     }
 

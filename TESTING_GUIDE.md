@@ -1,15 +1,18 @@
 # Voice Sticker Studio — Testing Guide
 
 ## Automated Tests (Local JVM & Robolectric)
-Run all unit and Robolectric tests:
+Run all unit and Robolectric tests (**17 suites, 59 tests, 0 failures**):
 ```bash
 ./gradlew :app:testDebugUnitTest
 ```
 Test suites included:
-- `AudioValidationAndProcessingTest`: 10.00s hard cap, trimming, fade-in/out, peak normalization, silence trimming, waveform peaks, WAV round-trip.
-- `AspectRatioAndImageTest`: All 8 presets + custom dimensions, Fit/Fill/Original/Stretch distortion checks, transparent 512×512 padding, flood-fill background removal, 96×96 tray icon sizing.
-- `WhatsAppValidationAndExportTest`: Min 3 / max 30 sticker pack rules, static/animated mixing rejection, plain `.ogg` rejection, >10s rejection, >256 KB rejection, `contents.json` `sound_file` generation, MP4 `edts` atom detection and stripping.
-- `StickerDatabaseRobolectricTest`: Room in-memory CRUD, ordered pack cross-reference sorting, audio clip storage, and foreign-key delete cascade.
+- `OggOpusAndAudioHardeningTest` (6): RFC 7845/3533 Ogg/Opus pages, CRC-32 validation, `0.1s`–`10.1s` durations, non-20ms EOS granule trimming, >255-segment pagination & continuation pages, giant 70 KB packet handling, silent audio & corrupt WAV rejection, MP4 `ftyp` & negative `stco` safety.
+- `WhatsAppValidationAndExportTest` (5): Min 3 / max 30 sticker pack rules, static/animated mixing, plain `.ogg`, >10s real Opus duration, >256 KB, duplicate filenames, metadata >128 chars, fake `.m4a`, `contents.json` `sound_file`, MP4 `edts` detection and stripping.
+- `AspectRatioMatrixAndMediaSecurityTest` (5): All 9 aspect ratio presets padded to `512×512` with transparent corners, corrupt image magic-byte rejection, `StickerContentProvider` write-mode rejection & magic-byte MIME detection, widget audio path confinement & safe filenames, WhatsApp version comparison.
+- `RepositoryAndMigrationRobolectricTest` (2): Shared-media reference-counted deletion, `AudioClip` retention while referenced by a sticker, pack `imageDataVersion` bump on deletion, full Room v1 → v2 → v3 → v4 migration preserving data.
+- `AudioValidationAndProcessingTest` (6), `VoiceEffectProcessorTest` (6), `CaptionAnimatorAndStyleTest` (6), `AudioImportAndThemeTest` (4), `TagsSfxAndNormalizationTest` (4), `AspectRatioAndImageTest` (4), `StickerContentProviderRobolectricTest` (4), `PackBackupManagerRobolectricTest` (2), `StickerDatabaseRobolectricTest` (1), `FavoriteWidgetDaoTest` (1), `TagsSfxDaoTest` (1), `ExampleRobolectricTest` (1), `ExampleUnitTest` (1).
+
+> **Note:** Automated tests run on the local JVM with Robolectric. Real-device WhatsApp import, live microphone capture, and hardware `MediaCodec` behavior must be verified on physical Android hardware.
 
 ## Manual Real-Device Testing Matrix
 Test on physical devices running **Android 8 (API 26)**, **Android 10 (API 29)**, **Android 12 (API 31)**, **Android 14 (API 34)**, and **Android 15+ (API 35+)** with a current WhatsApp installation:

@@ -50,16 +50,40 @@ class VoiceStickerWidgetProvider : AppWidgetProvider() {
         when (intent.action) {
             ACTION_PLAY_STICKER -> {
                 val stickerId = intent.getStringExtra(EXTRA_STICKER_ID) ?: return
-                val audioPath = intent.getStringExtra(EXTRA_AUDIO_PATH) ?: return
                 val appContext = context.applicationContext
-                WidgetPlaybackController.togglePlay(appContext, stickerId, audioPath) {
-                    refreshAllWidgets(appContext)
+                val pendingResult = goAsync()
+                scope.launch {
+                    try {
+                        val app = appContext as? VoiceStickerApp ?: return@launch
+                        val sticker = runCatching {
+                            app.container.stickerRepository.getById(stickerId)
+                        }.getOrNull() ?: return@launch
+                        val audioPath = sticker.audioPath ?: return@launch
+                        if (!isConfinedToDir(audioPath, app.container.storageManager.audioDir)) {
+                            WidgetPlaybackController.stop {
+                                refreshAllWidgets(appContext)
+                            }
+                            return@launch
+                        }
+                        WidgetPlaybackController.togglePlay(appContext, stickerId, audioPath) {
+                            refreshAllWidgets(appContext)
+                        }
+                    } finally {
+                        pendingResult.finish()
+                    }
                 }
             }
             ACTION_STOP_AUDIO -> {
                 val appContext = context.applicationContext
-                WidgetPlaybackController.stop {
-                    refreshAllWidgets(appContext)
+                val pendingResult = goAsync()
+                scope.launch {
+                    try {
+                        WidgetPlaybackController.stop {
+                            refreshAllWidgets(appContext)
+                        }
+                    } finally {
+                        pendingResult.finish()
+                    }
                 }
             }
             ACTION_REFRESH -> {
@@ -158,7 +182,6 @@ class VoiceStickerWidgetProvider : AppWidgetProvider() {
                 val playIntent = Intent(context, VoiceStickerWidgetProvider::class.java).apply {
                     action = ACTION_PLAY_STICKER
                     putExtra(EXTRA_STICKER_ID, sticker.id)
-                    putExtra(EXTRA_AUDIO_PATH, sticker.audioPath)
                 }
                 val playPending = PendingIntent.getBroadcast(
                     context,
@@ -191,9 +214,17 @@ class VoiceStickerWidgetProvider : AppWidgetProvider() {
         const val ACTION_STOP_AUDIO = "com.example.widget.ACTION_STOP_AUDIO"
         const val ACTION_REFRESH = "com.example.widget.ACTION_REFRESH"
         const val EXTRA_STICKER_ID = "extra_sticker_id"
-        const val EXTRA_AUDIO_PATH = "extra_audio_path"
 
         private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+        internal fun isConfinedToDir(path: String, allowedDir: File): Boolean {
+            if (path.isBlank()) return false
+            return runCatching {
+                val root = allowedDir.canonicalPath + File.separator
+                val target = File(path)
+                target.isFile && target.canonicalPath.startsWith(root)
+            }.getOrDefault(false)
+        }
 
         fun refreshAllWidgets(context: Context) {
             val intent = Intent(context, VoiceStickerWidgetProvider::class.java).apply {

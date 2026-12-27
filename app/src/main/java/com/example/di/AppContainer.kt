@@ -27,7 +27,8 @@ class AppContainer(context: Context) {
     val stickerRepository = StickerRepository(
         stickerDao = database.stickerDao(),
         packDao = database.stickerPackDao(),
-        storage = storageManager
+        storage = storageManager,
+        audioClipDao = database.audioClipDao()
     )
     val packRepository = PackRepository(
         packDao = database.stickerPackDao(),
@@ -35,7 +36,8 @@ class AppContainer(context: Context) {
     )
     val audioRepository = AudioRepository(
         audioClipDao = database.audioClipDao(),
-        storage = storageManager
+        storage = storageManager,
+        stickerDao = database.stickerDao()
     )
     val exportManager = WhatsAppExportManager(
         context = appContext,

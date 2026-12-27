@@ -73,6 +73,7 @@ object StickerImageProcessor {
 
     fun decodeSampled(file: File, maxDimension: Int = 1024): Result<Bitmap> = runCatching {
         require(file.exists() && file.length() > 0L) { "Image file is missing or empty." }
+        require(hasSupportedImageHeader(file)) { "Unsupported or corrupted image file." }
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(file.absolutePath, bounds)
         require(bounds.outWidth > 0 && bounds.outHeight > 0) {
@@ -96,13 +97,22 @@ object StickerImageProcessor {
             require(bounds.outWidth > 0 && bounds.outHeight > 0) {
                 "Unsupported or corrupted image."
             }
+            val orientation = runCatching {
+                context.contentResolver.openInputStream(uri)?.use { stream ->
+                    ExifInterface(stream).getAttributeInt(
+                        ExifInterface.TAG_ORIENTATION,
+                        ExifInterface.ORIENTATION_NORMAL
+                    )
+                } ?: ExifInterface.ORIENTATION_NORMAL
+            }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
             val opts = BitmapFactory.Options().apply {
                 inSampleSize = calculateInSampleSize(bounds.outWidth, bounds.outHeight, maxDimension)
                 inPreferredConfig = Bitmap.Config.ARGB_8888
             }
-            context.contentResolver.openInputStream(uri)?.use {
+            val raw = context.contentResolver.openInputStream(uri)?.use {
                 BitmapFactory.decodeStream(it, null, opts)
             } ?: error("Could not decode selected image.")
+            applyExifMatrix(raw, orientation)
         }
 
     fun calculateInSampleSize(width: Int, height: Int, maxDim: Int): Int {
@@ -113,6 +123,56 @@ object StickerImageProcessor {
         return inSampleSize
     }
 
+    internal fun hasSupportedImageHeader(file: File): Boolean {
+        val header = ByteArray(12)
+        val read = runCatching {
+            file.inputStream().use { it.read(header) }
+        }.getOrDefault(-1)
+        if (read < 3) return false
+        // JPEG: FF D8 FF
+        if ((header[0].toInt() and 0xFF) == 0xFF &&
+            (header[1].toInt() and 0xFF) == 0xD8 &&
+            (header[2].toInt() and 0xFF) == 0xFF
+        ) return true
+        // BMP: BM
+        if (header[0] == 'B'.code.toByte() && header[1] == 'M'.code.toByte()) return true
+        // ICO: 00 00 01 00
+        if (read >= 4 && header[0] == 0.toByte() && header[1] == 0.toByte() &&
+            header[2] == 1.toByte() && header[3] == 0.toByte()
+        ) return true
+        // GIF: GIF87a / GIF89a
+        if (read >= 6) {
+            val sig6 = String(header, 0, 6, Charsets.US_ASCII)
+            if (sig6 == "GIF87a" || sig6 == "GIF89a") return true
+        }
+        // PNG: 89 50 4E 47 0D 0A 1A 0A
+        if (read >= 8 &&
+            (header[0].toInt() and 0xFF) == 0x89 &&
+            header[1] == 'P'.code.toByte() &&
+            header[2] == 'N'.code.toByte() &&
+            header[3] == 'G'.code.toByte() &&
+            header[4] == 0x0D.toByte() &&
+            header[5] == 0x0A.toByte() &&
+            header[6] == 0x1A.toByte() &&
+            header[7] == 0x0A.toByte()
+        ) return true
+        // HEIF / HEIC / AVIF: bytes 4..7 == "ftyp"
+        if (read >= 12 &&
+            header[4] == 'f'.code.toByte() &&
+            header[5] == 't'.code.toByte() &&
+            header[6] == 'y'.code.toByte() &&
+            header[7] == 'p'.code.toByte()
+        ) return true
+        // WebP: RIFF....WEBP
+        if (read >= 12 &&
+            header[0] == 'R'.code.toByte() && header[1] == 'I'.code.toByte() &&
+            header[2] == 'F'.code.toByte() && header[3] == 'F'.code.toByte() &&
+            header[8] == 'W'.code.toByte() && header[9] == 'E'.code.toByte() &&
+            header[10] == 'B'.code.toByte() && header[11] == 'P'.code.toByte()
+        ) return true
+        return false
+    }
+
     private fun applyExifOrientation(bitmap: Bitmap, path: String): Bitmap {
         val orientation = runCatching {
             ExifInterface(path).getAttributeInt(
@@ -120,6 +180,10 @@ object StickerImageProcessor {
                 ExifInterface.ORIENTATION_NORMAL
             )
         }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+        return applyExifMatrix(bitmap, orientation)
+    }
+
+    private fun applyExifMatrix(bitmap: Bitmap, orientation: Int): Bitmap {
         val matrix = Matrix()
         when (orientation) {
             ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
@@ -127,6 +191,14 @@ object StickerImageProcessor {
             ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
             ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
             ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
+            ExifInterface.ORIENTATION_TRANSPOSE -> {
+                matrix.postRotate(90f)
+                matrix.postScale(-1f, 1f)
+            }
+            ExifInterface.ORIENTATION_TRANSVERSE -> {
+                matrix.postRotate(270f)
+                matrix.postScale(-1f, 1f)
+            }
             else -> return bitmap
         }
         return Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)

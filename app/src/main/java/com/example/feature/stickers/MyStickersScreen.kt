@@ -37,7 +37,6 @@ import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.StarBorder
 import androidx.compose.material.icons.rounded.Stop
-import androidx.compose.material.icons.rounded.VolumeUp
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -87,6 +86,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -129,7 +129,7 @@ class MyStickersViewModel(
     val sort: StateFlow<StickerSort> = _sort.asStateFlow()
 
     val availableTags: StateFlow<List<String>> = stickerRepository.allStickers
-        .combine(_selectedTag) { all, _ ->
+        .map { all ->
             all.flatMap { it.tags }.distinctBy { it.lowercase() }.sorted()
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -173,12 +173,15 @@ class MyStickersViewModel(
         viewModelScope.launch { stickerRepository.duplicate(stickerId) }
     }
 
-    fun delete(stickerId: String) {
+    fun delete(stickerId: String, onDeleted: () -> Unit = {}) {
         if (_playingStickerId.value == stickerId) {
             player.stop()
             _playingStickerId.value = null
         }
-        viewModelScope.launch { stickerRepository.delete(stickerId) }
+        viewModelScope.launch {
+            stickerRepository.delete(stickerId)
+            onDeleted()
+        }
     }
 
     fun toggleFavorite(sticker: Sticker, onUpdated: () -> Unit = {}) {
@@ -509,7 +512,11 @@ fun MyStickersScreen(
                                         IconButton(onClick = { shareTargetSticker = sticker }) {
                                             Icon(Icons.Rounded.Share, contentDescription = "Add to WhatsApp pack or share")
                                         }
-                                        IconButton(onClick = { viewModel.delete(sticker.id) }) {
+                                        IconButton(onClick = {
+                                            viewModel.delete(sticker.id) {
+                                                VoiceStickerWidgetProvider.refreshAllWidgets(context)
+                                            }
+                                        }) {
                                             Icon(
                                                 Icons.Rounded.Delete,
                                                 contentDescription = "Delete sticker",

@@ -42,15 +42,20 @@ class AudioRecorderEngine {
     private val isRecording = AtomicBoolean(false)
     private val isPaused = AtomicBoolean(false)
     private var recordingJob: Job? = null
+    @Volatile
     private var activeRecorder: AudioRecord? = null
     private val capturedChunks = mutableListOf<ShortArray>()
+    @Volatile
     private var sampleRate: Int = 48_000
+    @Volatile
     private var totalSamplesCaptured: Long = 0L
     private val chunkLock = Any()
+    private val recorderLock = Any()
 
     @SuppressLint("MissingPermission")
     fun startRecording(scope: CoroutineScope, maxDurationMs: Long = TimeFormat.MAX_AUDIO_DURATION_MS) {
         if (isRecording.get()) return
+        val safeMaxDurationMs = maxDurationMs.coerceIn(1L, TimeFormat.MAX_AUDIO_DURATION_MS)
         synchronized(chunkLock) {
             capturedChunks.clear()
             totalSamplesCaptured = 0L
@@ -86,14 +91,16 @@ class AudioRecorderEngine {
             return
         }
 
-        activeRecorder = recorder
+        synchronized(recorderLock) {
+            activeRecorder = recorder
+        }
         isRecording.set(true)
         isPaused.set(false)
-        _state.value = RecorderState(phase = RecordingPhase.RECORDING, maxDurationMs = maxDurationMs)
+        _state.value = RecorderState(phase = RecordingPhase.RECORDING, maxDurationMs = safeMaxDurationMs)
 
         recordingJob = scope.launch(Dispatchers.IO) {
             val readBuf = ShortArray((rate / 30).coerceAtLeast(256)) // ~33ms slices (30 fps real-time waveform)
-            val maxSamples = (maxDurationMs * rate) / 1000L
+            val maxSamples = (safeMaxDurationMs * rate) / 1000L
             val peaks = ArrayList<Float>(120)
             var peakHold = 0f
             try {
@@ -129,8 +136,8 @@ class AudioRecorderEngine {
                             val elapsed = (totalSamplesCaptured * 1000L) / rate
                             _state.value = RecorderState(
                                 phase = RecordingPhase.RECORDING,
-                                elapsedMs = elapsed.coerceAtMost(maxDurationMs),
-                                maxDurationMs = maxDurationMs,
+                                elapsedMs = elapsed.coerceAtMost(safeMaxDurationMs),
+                                maxDurationMs = safeMaxDurationMs,
                                 livePeaks = peaks.toList(),
                                 currentLevel = norm,
                                 rmsLevel = rms,
@@ -149,14 +156,12 @@ class AudioRecorderEngine {
             } finally {
                 isRecording.set(false)
                 isPaused.set(false)
-                runCatching { recorder.stop() }
-                runCatching { recorder.release() }
-                activeRecorder = null
+                releaseRecorder(recorder)
                 if (_state.value.phase != RecordingPhase.ERROR) {
                     val elapsed = (totalSamplesCaptured * 1000L) / sampleRate
                     _state.value = _state.value.copy(
                         phase = if (totalSamplesCaptured > 0) RecordingPhase.COMPLETED else RecordingPhase.IDLE,
-                        elapsedMs = elapsed.coerceAtMost(maxDurationMs),
+                        elapsedMs = elapsed.coerceAtMost(safeMaxDurationMs),
                         currentLevel = 0f
                     )
                 }
@@ -183,8 +188,8 @@ class AudioRecorderEngine {
         isPaused.set(false)
         val job = recordingJob
         recordingJob = null
-        runCatching {
-            activeRecorder?.stop()
+        synchronized(recorderLock) {
+            runCatching { activeRecorder?.stop() }
         }
         job?.cancel()
         return synchronized(chunkLock) {
@@ -221,14 +226,23 @@ class AudioRecorderEngine {
         isPaused.set(false)
         recordingJob?.cancel()
         recordingJob = null
-        runCatching { activeRecorder?.stop() }
-        runCatching { activeRecorder?.release() }
-        activeRecorder = null
+        releaseRecorder(null)
         synchronized(chunkLock) {
             capturedChunks.clear()
             totalSamplesCaptured = 0L
         }
         _state.value = RecorderState()
+    }
+
+    private fun releaseRecorder(expected: AudioRecord?) {
+        val toRelease = synchronized(recorderLock) {
+            val current = activeRecorder ?: return
+            if (expected != null && current !== expected) return
+            activeRecorder = null
+            current
+        }
+        runCatching { toRelease.stop() }
+        runCatching { toRelease.release() }
     }
 
     private fun findSupportedSampleRate(): Pair<Int, Int>? {

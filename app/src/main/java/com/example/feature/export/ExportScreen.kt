@@ -33,8 +33,8 @@ import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Info
-import androidx.compose.material.icons.rounded.Send
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
@@ -440,6 +440,13 @@ fun ExportScreen(
                                     style = MaterialTheme.typography.bodySmall,
                                     color = if (env.deviceOpusEncoderSupported) StatusSuccess else StatusWarning
                                 )
+                                if (env.isBelowRecommendedVersion) {
+                                    Text(
+                                        text = "Tip: Installed WhatsApp is older than ${WhatsAppCompatibility.MIN_SOUND_STICKER_VERSION_NOTE}. Sound stickers may require a newer WhatsApp build; Visual-Only mode remains supported.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = StatusWarning
+                                    )
+                                }
                                 if (env.isWhatsAppInstalled && env.isWhatsAppBusinessInstalled) {
                                     Spacer(Modifier.height(2.dp))
                                     Text("Import Target", style = MaterialTheme.typography.labelMedium)
@@ -686,7 +693,7 @@ fun ExportScreen(
                                         } else {
                                             "Add Sticker Pack to WhatsApp"
                                         },
-                                        icon = Icons.Rounded.Send,
+                                        icon = Icons.AutoMirrored.Rounded.Send,
                                         onClick = { launchWhatsAppImport() },
                                         modifier = Modifier
                                             .fillMaxWidth()

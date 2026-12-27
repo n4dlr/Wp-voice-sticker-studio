@@ -13,12 +13,24 @@ import java.nio.ByteOrder
  */
 object M4aAacEncoder {
 
+    private const val MAX_EMPTY_POLLS = 500
+    private const val MAX_AUDIO_DURATION_MS = 10_000L
+
     fun encode(buffer: PcmBuffer, outFile: File, bitrateBps: Int = 32_000): Result<File> = runCatching {
         require(!buffer.isEmpty) { "Cannot encode empty audio buffer." }
+        require(buffer.durationMs <= MAX_AUDIO_DURATION_MS) {
+            "Audio exceeds 10 seconds (${buffer.durationMs} ms)."
+        }
         outFile.parentFile?.mkdirs()
         if (outFile.exists()) outFile.delete()
 
-        val sampleRate = buffer.sampleRate.coerceIn(16_000, 48_000)
+        val targetRate = buffer.sampleRate.coerceIn(16_000, 48_000)
+        val inputPcm = if (buffer.sampleRate == targetRate) {
+            buffer
+        } else {
+            AudioProcessor.resample(buffer, targetRate)
+        }
+        val sampleRate = inputPcm.sampleRate
         val format = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, sampleRate, 1).apply {
             setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
             setInteger(MediaFormat.KEY_BIT_RATE, bitrateBps)
@@ -34,8 +46,8 @@ object M4aAacEncoder {
             codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             codec.start()
 
-            val pcmBytes = ByteBuffer.allocate(buffer.samples.size * 2).order(ByteOrder.LITTLE_ENDIAN)
-            for (s in buffer.samples) pcmBytes.putShort(s)
+            val pcmBytes = ByteBuffer.allocate(inputPcm.samples.size * 2).order(ByteOrder.LITTLE_ENDIAN)
+            for (s in inputPcm.samples) pcmBytes.putShort(s)
             val raw = pcmBytes.array()
 
             val info = MediaCodec.BufferInfo()
@@ -43,11 +55,14 @@ object M4aAacEncoder {
             var inputDone = false
             var outputDone = false
             var presentationUs = 0L
+            var emptyPolls = 0
 
             while (!outputDone) {
+                var madeProgress = false
                 if (!inputDone) {
                     val inIdx = codec.dequeueInputBuffer(10_000L)
                     if (inIdx >= 0) {
+                        madeProgress = true
                         val inBuf = codec.getInputBuffer(inIdx)
                         if (inBuf != null) {
                             inBuf.clear()
@@ -71,6 +86,7 @@ object M4aAacEncoder {
                 val outIdx = codec.dequeueOutputBuffer(info, 10_000L)
                 when {
                     outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                        madeProgress = true
                         if (!muxerStarted) {
                             trackIndex = muxer.addTrack(codec.outputFormat)
                             muxer.start()
@@ -78,6 +94,7 @@ object M4aAacEncoder {
                         }
                     }
                     outIdx >= 0 -> {
+                        madeProgress = true
                         val outBuf = codec.getOutputBuffer(outIdx)
                         val isConfig = (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
                         if (outBuf != null && info.size > 0 && !isConfig && muxerStarted) {
@@ -90,6 +107,12 @@ object M4aAacEncoder {
                             outputDone = true
                         }
                     }
+                }
+                if (madeProgress) {
+                    emptyPolls = 0
+                } else {
+                    emptyPolls++
+                    check(emptyPolls <= MAX_EMPTY_POLLS) { "AAC encoder timed out before finishing." }
                 }
             }
         } finally {

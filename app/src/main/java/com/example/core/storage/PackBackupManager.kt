@@ -161,6 +161,8 @@ class PackBackupManager(
             val manifestFile = File(workDir, MANIFEST_FILE)
             require(manifestFile.isFile) { "Invalid backup archive: missing manifest.json." }
             val manifest = JSONObject(manifestFile.readText(Charsets.UTF_8))
+            val format = manifest.optString("format", "")
+            require(format == "vss-backup") { "Invalid backup archive format: $format." }
             val version = manifest.optInt("version", 0)
             require(version in 1..FORMAT_VERSION) { "Unsupported backup version: $version." }
 
@@ -177,7 +179,12 @@ class PackBackupManager(
 
             fun restoreMedia(entry: String, dir: File, prefix: String): String? {
                 if (entry.isBlank()) return null
-                val candidate = File(workDir, entry)
+                val normalized = entry.replace('\\', '/')
+                if (normalized.startsWith("/") || normalized.contains("..") || normalized.any { it.code < 0x20 }) {
+                    skipped++
+                    return null
+                }
+                val candidate = File(workDir, normalized)
                 if (!candidate.isFile || !candidate.canonicalPath.startsWith(canonicalRoot)) {
                     skipped++
                     return null
@@ -251,6 +258,10 @@ class PackBackupManager(
                 val packName = obj.optString("name", "Restored Pack").trim().ifBlank { "Restored Pack" }
                 val publisher = obj.optString("publisher", "Voice Sticker Studio").trim()
                 val created = packRepository.createPack(packName, publisher, obj.optBoolean("isAnimated", false))
+                val trayPath = restoreMedia(obj.optString("trayIconEntry"), storage.stickersDir, "tray")
+                if (trayPath != null) {
+                    packRepository.setTrayIconPath(created.id, trayPath)
+                }
                 val ids = obj.optJSONArray("stickerIds")
                 if (ids != null) {
                     for (idx in 0 until ids.length()) {
@@ -278,7 +289,11 @@ class PackBackupManager(
                 count++
                 require(count <= MAX_ENTRIES) { "Backup contains too many files." }
                 val clean = entry.name.replace('\\', '/')
-                if (!entry.isDirectory && clean.isNotBlank() && !clean.contains("..")) {
+                val isUnsafe = clean.isBlank() ||
+                    clean.startsWith("/") ||
+                    clean.contains("..") ||
+                    clean.any { it.code < 0x20 }
+                if (!entry.isDirectory && !isUnsafe) {
                     val outFile = File(destDir, clean)
                     require(outFile.canonicalPath.startsWith(rootPrefix)) {
                         "Unsafe path rejected inside backup archive."
@@ -378,17 +393,17 @@ class PackBackupManager(
             customWidth = obj.optInt("customWidth", 512),
             customHeight = obj.optInt("customHeight", 512),
             fitModeId = obj.optString("fitModeId", "fit"),
-            scale = obj.optDouble("scale", 1.0).toFloat(),
-            offsetX = obj.optDouble("offsetX", 0.0).toFloat(),
-            offsetY = obj.optDouble("offsetY", 0.0).toFloat(),
-            rotationDegrees = obj.optDouble("rotationDegrees", 0.0).toFloat(),
+            scale = finiteFloat(obj.optDouble("scale", 1.0), 1f).coerceIn(0.1f, 5f),
+            offsetX = finiteFloat(obj.optDouble("offsetX", 0.0), 0f).coerceIn(-10f, 10f),
+            offsetY = finiteFloat(obj.optDouble("offsetY", 0.0), 0f).coerceIn(-10f, 10f),
+            rotationDegrees = finiteFloat(obj.optDouble("rotationDegrees", 0.0), 0f).coerceIn(-360f, 360f),
             flipHorizontal = obj.optBoolean("flipHorizontal", false),
             flipVertical = obj.optBoolean("flipVertical", false),
             transparentCanvas = obj.optBoolean("transparentCanvas", true),
             backgroundColorArgb = obj.optInt("backgroundColorArgb", 0),
             removeBackground = obj.optBoolean("removeBackground", false),
-            bgTolerance = obj.optDouble("bgTolerance", 0.16).toFloat(),
-            borderWidthPx = obj.optInt("borderWidthPx", 0),
+            bgTolerance = finiteFloat(obj.optDouble("bgTolerance", 0.16), 0.16f).coerceIn(0f, 1f),
+            borderWidthPx = obj.optInt("borderWidthPx", 0).coerceIn(0, 64),
             borderColorArgb = obj.optInt("borderColorArgb", -1),
             cropToSquareOnExport = obj.optBoolean("cropToSquareOnExport", false),
             isAnimated = obj.optBoolean("isAnimated", false),
@@ -416,6 +431,9 @@ class PackBackupManager(
             }
         )
     }
+
+    private fun finiteFloat(value: Double, fallback: Float): Float =
+        if (value.isFinite()) value.toFloat() else fallback
 
     private class ByteCountingStream(private val out: OutputStream) : OutputStream() {
         var total = 0L
