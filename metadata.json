@@ -1,0 +1,6 @@
+{
+  "name": "Voice Sticker Studio",
+  "description": "Offline-first Android voice sticker studio with custom aspect ratios, audio recording & 10-second trimming, and official WhatsApp Sound Stickers integration.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
