@@ -29,7 +29,9 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Modifier
+import kotlinx.coroutines.launch
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
@@ -104,11 +106,17 @@ fun VoiceStickerNavApp(container: AppContainer) {
     val settings by container.settingsStore.settingsFlow.collectAsStateWithLifecycle(
         initialValue = com.example.data.preferences.StudioSettings()
     )
+    val scope = rememberCoroutineScope()
 
     val appContext = LocalContext.current.applicationContext as VoiceStickerApp
     val packsVm: PacksViewModel = viewModel(
         factory = simpleFactory {
-            PacksViewModel(container.packRepository, container.stickerRepository, container.settingsStore)
+            PacksViewModel(
+                container.packRepository,
+                container.stickerRepository,
+                container.settingsStore,
+                container.packBackupManager
+            )
         }
     )
 
@@ -156,6 +164,7 @@ fun VoiceStickerNavApp(container: AppContainer) {
                         factory = simpleFactory {
                             MyStickersViewModel(
                                 container.stickerRepository,
+                                container.packRepository,
                                 container.audioDecoder,
                                 container.exportManager
                             )
@@ -165,7 +174,8 @@ fun VoiceStickerNavApp(container: AppContainer) {
                         viewModel = vm,
                         previewVolume = settings.previewVolume,
                         onCreateNew = { navController.navigate(Routes.editor()) },
-                        onEditSticker = { id -> navController.navigate(Routes.editor(stickerId = id)) }
+                        onEditSticker = { id -> navController.navigate(Routes.editor(stickerId = id)) },
+                        onExportPack = { packId -> navController.navigate(Routes.exportPack(packId)) }
                     )
                 }
 
@@ -197,12 +207,16 @@ fun VoiceStickerNavApp(container: AppContainer) {
                             ExportViewModel(
                                 appContext,
                                 container.packRepository,
+                                container.stickerRepository,
                                 container.exportManager,
                                 container.settingsStore
                             )
                         }
                     )
-                    ExportScreen(viewModel = vm)
+                    ExportScreen(
+                        viewModel = vm,
+                        onOpenPack = { packId -> navController.navigate(Routes.packDetail(packId)) }
+                    )
                 }
 
                 composable(
@@ -215,6 +229,7 @@ fun VoiceStickerNavApp(container: AppContainer) {
                             ExportViewModel(
                                 appContext,
                                 container.packRepository,
+                                container.stickerRepository,
                                 container.exportManager,
                                 container.settingsStore
                             )
@@ -223,6 +238,7 @@ fun VoiceStickerNavApp(container: AppContainer) {
                     ExportScreen(
                         viewModel = vm,
                         initialPackId = packId,
+                        onOpenPack = { id -> navController.navigate(Routes.packDetail(id)) },
                         onBack = { navController.popBackStack() }
                     )
                 }
@@ -250,7 +266,11 @@ fun VoiceStickerNavApp(container: AppContainer) {
                 composable(Routes.SETTINGS) {
                     val vm: SettingsViewModel = viewModel(
                         factory = simpleFactory {
-                            SettingsViewModel(container.settingsStore, container.storageManager)
+                            SettingsViewModel(
+                                container.settingsStore,
+                                container.storageManager,
+                                container.packBackupManager
+                            )
                         }
                     )
                     SettingsScreen(
@@ -277,7 +297,8 @@ fun VoiceStickerNavApp(container: AppContainer) {
                                 container.audioRepository,
                                 container.audioDecoder,
                                 container.storageManager,
-                                container.settingsStore
+                                container.settingsStore,
+                                container.speechTranscriber
                             )
                         }
                     )
@@ -287,6 +308,12 @@ fun VoiceStickerNavApp(container: AppContainer) {
                         stickerId = stickerId,
                         audioClipId = audioClipId,
                         previewVolume = settings.previewVolume,
+                        themeMode = settings.themeMode,
+                        themePalette = settings.themePalette,
+                        workspaceWavePattern = settings.workspaceWavePattern,
+                        onThemeModeChange = { mode -> scope.launch { container.settingsStore.setThemeMode(mode) } },
+                        onThemePaletteChange = { palette -> scope.launch { container.settingsStore.setThemePalette(palette) } },
+                        onWavePatternChange = { pattern -> scope.launch { container.settingsStore.setWorkspaceWavePattern(pattern) } },
                         onSavedAndDone = { navController.popBackStack() },
                         onBack = { navController.popBackStack() }
                     )

@@ -20,4 +20,8 @@
     <string name="cd_hero_banner">Voice Sticker Studio creative banner</string>
     <string name="cd_empty_stickers">Empty sticker workspace illustration</string>
     <string name="whatsapp_provider_label">Voice Sticker Studio Provider</string>
+    <string name="widget_description">Quick-play your favorite voice stickers right from your home screen.</string>
+    <string name="cd_favorite_sticker">Add to widget favorites</string>
+    <string name="cd_unfavorite_sticker">Remove from widget favorites</string>
+    <string name="cd_workspace_theme">Customize workspace theme and sound wave pattern</string>
 </resources>

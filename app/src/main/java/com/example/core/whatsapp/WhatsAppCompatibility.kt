@@ -12,10 +12,12 @@ data class WhatsAppEnvironmentInfo(
     val isWhatsAppBusinessInstalled: Boolean,
     val whatsAppBusinessVersionName: String?,
     val canResolveStickerIntent: Boolean,
+    val canResolveWhatsApp: Boolean = isWhatsAppInstalled,
+    val canResolveBusiness: Boolean = isWhatsAppBusinessInstalled,
     val deviceOpusEncoderSupported: Boolean,
     val androidSdkInt: Int
 ) {
-    val hasAnyWhatsApp: Boolean get() = isWhatsAppInstalled || isWhatsAppBusinessInstalled
+    val hasAnyWhatsApp: Boolean get() = isWhatsAppInstalled || isWhatsAppBusinessInstalled || canResolveStickerIntent
 }
 
 object WhatsAppCompatibility {
@@ -30,13 +32,17 @@ object WhatsAppCompatibility {
         val bizIntent = Intent(WhatsAppSpec.ACTION_ENABLE_STICKER_PACK).apply {
             `package` = WhatsAppSpec.PACKAGE_WHATSAPP_BUSINESS
         }
-        val canResolve = resolveIntentExists(pm, intent) || resolveIntentExists(pm, bizIntent)
+        val canWa = resolveIntentExists(pm, intent)
+        val canBiz = resolveIntentExists(pm, bizIntent)
+        val canAny = canWa || canBiz || resolveIntentExists(pm, Intent(WhatsAppSpec.ACTION_ENABLE_STICKER_PACK))
         return WhatsAppEnvironmentInfo(
             isWhatsAppInstalled = waVersion != null,
             whatsAppVersionName = waVersion,
             isWhatsAppBusinessInstalled = waBizVersion != null,
             whatsAppBusinessVersionName = waBizVersion,
-            canResolveStickerIntent = canResolve,
+            canResolveStickerIntent = canAny,
+            canResolveWhatsApp = canWa,
+            canResolveBusiness = canBiz,
             deviceOpusEncoderSupported = OggOpusMuxer.isDeviceOpusEncoderAvailable(),
             androidSdkInt = Build.VERSION.SDK_INT
         )

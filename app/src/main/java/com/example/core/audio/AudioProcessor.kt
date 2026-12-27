@@ -2,8 +2,50 @@ package com.example.core.audio
 
 import com.example.core.common.TimeFormat
 import kotlin.math.abs
+import kotlin.math.log10
 import kotlin.math.max
+import kotlin.math.pow
 import kotlin.math.roundToInt
+import kotlin.math.sqrt
+import kotlin.math.tanh
+
+enum class NormalizationTarget(
+    val id: String,
+    val label: String,
+    val targetRmsDbfs: Float,
+    val peakCeiling: Float
+) {
+    PUNCHY("punchy", "WhatsApp Punchy (-13 dB)", -13f, 0.94f),
+    BALANCED("balanced", "Balanced (-16 dB)", -16f, 0.90f),
+    PEAK_ONLY("peak_only", "Peak Safe (-1 dB)", -18f, 0.94f);
+
+    companion object {
+        fun fromId(id: String): NormalizationTarget =
+            entries.firstOrNull { it.id == id } ?: PUNCHY
+    }
+}
+
+enum class LoudnessStatus(val label: String) {
+    SILENT("Silent"),
+    VERY_QUIET("Very Quiet"),
+    QUIET("Quiet"),
+    BALANCED("Balanced"),
+    LOUD("Loud"),
+    CLIPPING("Clipping Risk")
+}
+
+data class AudioLoudnessReport(
+    val peakLinear: Float,
+    val rmsLinear: Float,
+    val peakDbfs: Float,
+    val rmsDbfs: Float,
+    val recommendedGainDb: Float,
+    val status: LoudnessStatus
+) {
+    val needsBoost: Boolean get() = status == LoudnessStatus.VERY_QUIET || status == LoudnessStatus.QUIET
+    val peakLabel: String get() = if (peakLinear <= 0.0005f) "-∞ dB" else String.format(java.util.Locale.US, "%.1f dB", peakDbfs)
+    val rmsLabel: String get() = if (rmsLinear <= 0.0005f) "-∞ dB" else String.format(java.util.Locale.US, "%.1f dB", rmsDbfs)
+}
 
 data class AudioEditParams(
     val trimStartMs: Long = 0L,
@@ -12,7 +54,10 @@ data class AudioEditParams(
     val fadeInMs: Long = 0L,
     val fadeOutMs: Long = 0L,
     val normalize: Boolean = false,
-    val removeSilence: Boolean = false
+    val normalizationTarget: NormalizationTarget = NormalizationTarget.PUNCHY,
+    val removeSilence: Boolean = false,
+    val voiceEffect: VoiceEffectParams = VoiceEffectParams(),
+    val soundEffects: List<SoundEffectMix> = emptyList()
 )
 
 enum class TrimHandle { START, END }
@@ -111,23 +156,102 @@ object AudioProcessor {
 
     fun formatDbfs(linearLevel: Float): String {
         if (linearLevel <= 0.0005f) return "-∞ dB"
-        val db = 20.0 * kotlin.math.log10(linearLevel.toDouble())
+        val db = 20.0 * log10(linearLevel.toDouble())
         return String.format(java.util.Locale.US, "%.1f dB", db.coerceIn(-60.0, 0.0))
     }
 
-    fun applyEdits(source: PcmBuffer, params: AudioEditParams, targetRate: Int = source.sampleRate): PcmBuffer {
+    /** Computes RMS loudness, peak level, status classification, and suggested makeup gain in dB. */
+    fun analyzeLoudness(
+        buffer: PcmBuffer,
+        target: NormalizationTarget = NormalizationTarget.PUNCHY
+    ): AudioLoudnessReport {
+        if (buffer.isEmpty) {
+            return AudioLoudnessReport(0f, 0f, -60f, -60f, 0f, LoudnessStatus.SILENT)
+        }
+        var maxAmp = 0
+        var sumSq = 0.0
+        for (s in buffer.samples) {
+            val v = s.toDouble() / Short.MAX_VALUE.toDouble()
+            val a = abs(s.toInt())
+            if (a > maxAmp) maxAmp = a
+            sumSq += v * v
+        }
+        val peak = (maxAmp.toFloat() / Short.MAX_VALUE.toFloat()).coerceIn(0f, 1f)
+        val rms = sqrt(sumSq / buffer.samples.size.coerceAtLeast(1)).toFloat().coerceIn(0f, 1f)
+        val peakDb = if (peak <= 0.0005f) -60f else (20.0 * log10(peak.toDouble())).toFloat().coerceIn(-60f, 0f)
+        val rmsDb = if (rms <= 0.0005f) -60f else (20.0 * log10(rms.toDouble())).toFloat().coerceIn(-60f, 0f)
+
+        val status = when {
+            peak < 0.008f -> LoudnessStatus.SILENT
+            peak >= 0.985f -> LoudnessStatus.CLIPPING
+            rmsDb < -26f -> LoudnessStatus.VERY_QUIET
+            rmsDb < -19f -> LoudnessStatus.QUIET
+            rmsDb <= -11f -> LoudnessStatus.BALANCED
+            else -> LoudnessStatus.LOUD
+        }
+        val recDb = if (status == LoudnessStatus.SILENT) {
+            0f
+        } else {
+            (target.targetRmsDbfs - rmsDb).coerceIn(-6f, 24f)
+        }
+        return AudioLoudnessReport(peak, rms, peakDb, rmsDb, recDb, status)
+    }
+
+    /**
+     * Automated RMS + peak soft-limiter normalizer. Safely raises quiet microphone recordings
+     * to WhatsApp-friendly loudness while preventing harsh digital clipping.
+     */
+    fun autoNormalize(
+        source: PcmBuffer,
+        target: NormalizationTarget = NormalizationTarget.PUNCHY
+    ): PcmBuffer {
         if (source.isEmpty) return source
+        if (target == NormalizationTarget.PEAK_ONLY) {
+            return normalizePeak(source, target.peakCeiling)
+        }
+        val report = analyzeLoudness(source, target)
+        if (report.status == LoudnessStatus.SILENT) return source
+
+        val makeupGain = 10.0.pow(report.recommendedGainDb.toDouble() / 20.0).toFloat().coerceIn(0.5f, 16f)
+        val ceiling = target.peakCeiling.coerceIn(0.5f, 0.98f)
+        val out = ShortArray(source.samples.size)
+        val knee = 0.72f
+
+        for (i in source.samples.indices) {
+            var x = (source.samples[i] / Short.MAX_VALUE.toFloat()) * makeupGain
+            val ax = abs(x)
+            if (ax > knee) {
+                val excess = (ax - knee) / (ceiling - knee).coerceAtLeast(0.05f)
+                val compressed = knee + (ceiling - knee) * tanh(excess.toDouble()).toFloat()
+                x = if (x >= 0f) compressed else -compressed
+            }
+            out[i] = (x.coerceIn(-ceiling, ceiling) * Short.MAX_VALUE)
+                .roundToInt()
+                .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                .toShort()
+        }
+        return PcmBuffer(out, source.sampleRate)
+    }
+
+    fun applyEdits(source: PcmBuffer, params: AudioEditParams, targetRate: Int = source.sampleRate): PcmBuffer {
+        if (source.isEmpty && params.soundEffects.isEmpty()) return source
         var processed = trim(source, params.trimStartMs, params.trimEndMs)
-        if (params.removeSilence) {
+        if (params.removeSilence && !processed.isEmpty) {
             processed = trimSilence(processed)
         }
-        if (processed.isEmpty) return processed
-        if (params.normalize) {
-            processed = normalizePeak(processed, targetPeak = 0.92f)
+        if (params.normalize && !processed.isEmpty) {
+            processed = autoNormalize(processed, params.normalizationTarget)
         }
-        if (abs(params.volume - 1.0f) > 0.005f) {
+        if (params.voiceEffect.isActive && !processed.isEmpty) {
+            processed = VoiceEffectProcessor.apply(processed, params.voiceEffect)
+        }
+        if (abs(params.volume - 1.0f) > 0.005f && !processed.isEmpty) {
             processed = applyGain(processed, params.volume.coerceIn(0f, 2.5f))
         }
+        if (params.soundEffects.isNotEmpty()) {
+            processed = SoundEffectLibrary.mixOnto(processed, params.soundEffects, MAX_DURATION_MS)
+        }
+        if (processed.isEmpty) return processed
         if (params.fadeInMs > 0L || params.fadeOutMs > 0L) {
             processed = applyFades(processed, params.fadeInMs, params.fadeOutMs)
         }

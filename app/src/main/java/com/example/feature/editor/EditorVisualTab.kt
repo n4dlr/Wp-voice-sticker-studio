@@ -26,6 +26,7 @@ import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.RotateRight
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -41,6 +42,18 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import com.example.core.common.AspectRatioPreset
+import com.example.core.image.BadgePosition
+import com.example.core.image.BadgePresetStyle
+import com.example.core.image.BorderFrameStyle
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.LocalOffer
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import com.example.core.image.StickerShape
+import com.example.domain.model.StickerTags
 import com.example.ui.components.InteractiveAspectRatioGrid
 import com.example.ui.theme.MonoBadgeStyle
 import kotlin.math.roundToInt
@@ -66,9 +79,18 @@ fun EditorVisualTab(
     onRemoveBgToggle: (Boolean) -> Unit,
     onBgToleranceChange: (Float) -> Unit,
     onBorderWidthChange: (Int) -> Unit,
-    onBorderColorSelect: (Int) -> Unit
+    onBorderColorSelect: (Int) -> Unit,
+    onShapeSelect: (StickerShape) -> Unit = {},
+    onFrameStyleSelect: (BorderFrameStyle) -> Unit = {},
+    onBadgePresetSelect: (BadgePresetStyle) -> Unit = {},
+    onBadgeTextChange: (String) -> Unit = {},
+    onBadgePositionSelect: (BadgePosition) -> Unit = {},
+    onToggleTag: (String) -> Unit = {},
+    onAddCustomTag: (String) -> Unit = {},
+    onRemoveTag: (String) -> Unit = {}
 ) {
     val t = state.transform
+    var customTagDraft by remember { mutableStateOf("") }
 
     Column(
         modifier = Modifier
@@ -141,6 +163,98 @@ fun EditorVisualTab(
                     singleLine = true,
                     modifier = Modifier.weight(1f)
                 )
+            }
+        }
+
+        // Tags & Quick Search Metadata
+        Surface(
+            shape = MaterialTheme.shapes.large,
+            color = MaterialTheme.colorScheme.surfaceContainer
+        ) {
+            Column(
+                modifier = Modifier.padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            Icons.Rounded.LocalOffer,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text("Tags for Quick Search", style = MaterialTheme.typography.titleSmall)
+                    }
+                    Text(
+                        "${state.tags.size}/${StickerTags.MAX_TAGS}",
+                        style = MonoBadgeStyle,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    StickerTags.PRESETS.forEach { preset ->
+                        val selected = state.tags.any { it.equals(preset, ignoreCase = true) }
+                        FilterChip(
+                            selected = selected,
+                            onClick = { onToggleTag(preset) },
+                            label = { Text("#$preset") },
+                            modifier = Modifier.testTag("editor_tag_${preset.lowercase()}")
+                        )
+                    }
+                    state.tags.filter { tag ->
+                        StickerTags.PRESETS.none { it.equals(tag, ignoreCase = true) }
+                    }.forEach { custom ->
+                        FilterChip(
+                            selected = true,
+                            onClick = { onRemoveTag(custom) },
+                            label = { Text("#$custom") },
+                            trailingIcon = {
+                                Icon(
+                                    Icons.Rounded.Close,
+                                    contentDescription = "Remove tag $custom",
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        )
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedTextField(
+                        value = customTagDraft,
+                        onValueChange = { customTagDraft = it.take(StickerTags.MAX_TAG_LENGTH) },
+                        label = { Text("Add custom tag") },
+                        singleLine = true,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("editor_custom_tag_input")
+                    )
+                    FilledTonalButton(
+                        onClick = {
+                            onAddCustomTag(customTagDraft)
+                            customTagDraft = ""
+                        },
+                        enabled = customTagDraft.isNotBlank() && state.tags.size < StickerTags.MAX_TAGS,
+                        modifier = Modifier.testTag("editor_add_tag_button")
+                    ) {
+                        Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Add")
+                    }
+                }
             }
         }
 
@@ -293,7 +407,33 @@ fun EditorVisualTab(
             }
         }
 
-        // Die-Cut Border Stroke
+        // Sticker Shape Mask
+        Surface(
+            shape = MaterialTheme.shapes.large,
+            color = MaterialTheme.colorScheme.surfaceContainer
+        ) {
+            Column(
+                modifier = Modifier.padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text("Sticker Shape", style = MaterialTheme.typography.titleSmall)
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    StickerShape.entries.forEach { shape ->
+                        FilterChip(
+                            selected = t.stickerShape == shape,
+                            onClick = { onShapeSelect(shape) },
+                            label = { Text(shape.label) },
+                            modifier = Modifier.testTag("editor_shape_${shape.id}")
+                        )
+                    }
+                }
+            }
+        }
+
+        // Border Frame Style & Stroke Width
         Surface(
             shape = MaterialTheme.shapes.large,
             color = MaterialTheme.colorScheme.surfaceContainer
@@ -306,19 +446,33 @@ fun EditorVisualTab(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Text("Sticker Outline Border", style = MaterialTheme.typography.titleSmall)
+                    Text("Border Frame", style = MaterialTheme.typography.titleSmall)
                     Text("${t.borderWidthPx} px", style = MonoBadgeStyle, color = MaterialTheme.colorScheme.primary)
+                }
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    BorderFrameStyle.entries.forEach { style ->
+                        FilterChip(
+                            selected = t.borderFrameStyle == style,
+                            onClick = { onFrameStyleSelect(style) },
+                            label = { Text(style.label) },
+                            modifier = Modifier.testTag("editor_frame_${style.id}")
+                        )
+                    }
                 }
                 Slider(
                     value = t.borderWidthPx.toFloat(),
                     onValueChange = { onBorderWidthChange(it.roundToInt()) },
-                    valueRange = 0f..18f
+                    valueRange = 0f..22f
                 )
-                if (t.borderWidthPx > 0) {
+                if (t.borderWidthPx > 0 || t.borderFrameStyle == BorderFrameStyle.POLAROID) {
                     val strokeColors = listOf(
                         Color.WHITE,
                         Color.parseColor("#10D9A0"),
                         Color.parseColor("#FF6B4A"),
+                        Color.parseColor("#FFD166"),
                         Color.parseColor("#8B7CFF"),
                         Color.parseColor("#111720")
                     )
@@ -338,6 +492,55 @@ fun EditorVisualTab(
                                         color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline,
                                         shape = CircleShape
                                     )
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Meme & Reaction Badge Presets
+        Surface(
+            shape = MaterialTheme.shapes.large,
+            color = MaterialTheme.colorScheme.surfaceContainer
+        ) {
+            Column(
+                modifier = Modifier.padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text("Meme & Reaction Badges", style = MaterialTheme.typography.titleSmall)
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    BadgePresetStyle.entries.forEach { badge ->
+                        FilterChip(
+                            selected = t.badgePreset == badge,
+                            onClick = { onBadgePresetSelect(badge) },
+                            label = { Text(badge.label) },
+                            modifier = Modifier.testTag("editor_badge_${badge.id}")
+                        )
+                    }
+                }
+                if (t.badgePreset != BadgePresetStyle.NONE) {
+                    OutlinedTextField(
+                        value = t.badgeCustomText,
+                        onValueChange = { onBadgeTextChange(it.take(12)) },
+                        label = { Text("Badge Label (optional)") },
+                        placeholder = { Text(t.badgePreset.defaultText) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Text("Badge Position", style = MaterialTheme.typography.bodySmall)
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        BadgePosition.entries.forEach { pos ->
+                            FilterChip(
+                                selected = t.badgePosition == pos,
+                                onClick = { onBadgePositionSelect(pos) },
+                                label = { Text(pos.label) }
                             )
                         }
                     }

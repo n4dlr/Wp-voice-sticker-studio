@@ -1,6 +1,9 @@
 package com.example.feature.packs
 
+import android.net.Uri
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -26,11 +29,19 @@ import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.automirrored.rounded.DriveFileMove
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.FileDownload
+import androidx.compose.material.icons.rounded.FileUpload
 import androidx.compose.material.icons.rounded.Inventory2
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.material.icons.rounded.RemoveCircleOutline
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -61,6 +72,7 @@ import androidx.lifecycle.viewModelScope
 import coil.compose.AsyncImage
 import com.example.R
 import com.example.core.common.TimeFormat
+import com.example.core.storage.PackBackupManager
 import com.example.core.whatsapp.WhatsAppSpec
 import com.example.data.preferences.SettingsStore
 import com.example.data.repository.PackRepository
@@ -73,8 +85,10 @@ import com.example.ui.components.StatusPill
 import com.example.ui.components.StudioPrimaryButton
 import com.example.ui.components.StudioTopBar
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -83,7 +97,8 @@ import java.io.File
 class PacksViewModel(
     private val packRepository: PackRepository,
     private val stickerRepository: StickerRepository,
-    private val settingsStore: SettingsStore
+    private val settingsStore: SettingsStore,
+    private val backupManager: PackBackupManager? = null
 ) : ViewModel() {
 
     val packs: StateFlow<List<StickerPack>> = packRepository.allPacks
@@ -91,6 +106,15 @@ class PacksViewModel(
 
     val allStickers: StateFlow<List<Sticker>> = stickerRepository.allStickers
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    private val _backupBusy = MutableStateFlow(false)
+    val backupBusy: StateFlow<Boolean> = _backupBusy.asStateFlow()
+
+    private val _backupMessage = MutableStateFlow<String?>(null)
+    val backupMessage: StateFlow<String?> = _backupMessage.asStateFlow()
+
+    private val _backupError = MutableStateFlow(false)
+    val backupError: StateFlow<Boolean> = _backupError.asStateFlow()
 
     fun observePack(packId: String): Flow<StickerPack?> = packRepository.observePackDetail(packId)
 
@@ -130,6 +154,69 @@ class PacksViewModel(
         ids.add(toIndex, item)
         viewModelScope.launch { packRepository.reorderStickers(pack.id, ids) }
     }
+
+    fun moveStickerBetweenPacks(fromPackId: String, toPackId: String, stickerId: String) {
+        if (fromPackId == toPackId) return
+        viewModelScope.launch {
+            packRepository.addStickerToPack(toPackId, stickerId)
+            packRepository.removeStickerFromPack(fromPackId, stickerId)
+        }
+    }
+
+    fun exportAllBackup(uri: Uri) {
+        val mgr = backupManager ?: return
+        viewModelScope.launch {
+            _backupBusy.value = true
+            _backupError.value = false
+            mgr.exportAllPacksToUri(uri)
+                .onSuccess { summary ->
+                    _backupMessage.value = "Backed up ${summary.packCount} pack(s), ${summary.stickerCount} sticker(s) (${TimeFormat.formatBytes(summary.bytesWritten)})."
+                }
+                .onFailure { err ->
+                    _backupError.value = true
+                    _backupMessage.value = err.message ?: "Backup export failed."
+                }
+            _backupBusy.value = false
+        }
+    }
+
+    fun exportSinglePackBackup(packId: String, uri: Uri) {
+        val mgr = backupManager ?: return
+        viewModelScope.launch {
+            _backupBusy.value = true
+            _backupError.value = false
+            mgr.exportSinglePackToUri(packId, uri)
+                .onSuccess { summary ->
+                    _backupMessage.value = "Exported pack backup (${summary.stickerCount} stickers, ${TimeFormat.formatBytes(summary.bytesWritten)})."
+                }
+                .onFailure { err ->
+                    _backupError.value = true
+                    _backupMessage.value = err.message ?: "Pack backup export failed."
+                }
+            _backupBusy.value = false
+        }
+    }
+
+    fun importBackup(uri: Uri) {
+        val mgr = backupManager ?: return
+        viewModelScope.launch {
+            _backupBusy.value = true
+            _backupError.value = false
+            mgr.importBackupFromUri(uri)
+                .onSuccess { summary ->
+                    _backupMessage.value = "Restored ${summary.importedPacks} pack(s), ${summary.importedStickers} sticker(s), ${summary.importedAudioClips} audio clip(s)."
+                }
+                .onFailure { err ->
+                    _backupError.value = true
+                    _backupMessage.value = err.message ?: "Backup import failed."
+                }
+            _backupBusy.value = false
+        }
+    }
+
+    fun clearBackupMessage() {
+        _backupMessage.value = null
+    }
 }
 
 @Composable
@@ -139,8 +226,31 @@ fun PacksScreen(
     onExportPack: (String) -> Unit
 ) {
     val packs by viewModel.packs.collectAsStateWithLifecycle()
+    val backupBusy by viewModel.backupBusy.collectAsStateWithLifecycle()
+    val backupMessage by viewModel.backupMessage.collectAsStateWithLifecycle()
+    val backupError by viewModel.backupError.collectAsStateWithLifecycle()
     var showCreateDialog by remember { mutableStateOf(false) }
     var editingPack by remember { mutableStateOf<StickerPack?>(null) }
+    var packQuery by remember { mutableStateOf("") }
+    val filteredPacks = remember(packs, packQuery) {
+        val q = packQuery.trim()
+        if (q.isEmpty()) packs else packs.filter { pack ->
+            pack.name.contains(q, ignoreCase = true) ||
+                pack.publisher.contains(q, ignoreCase = true) ||
+                pack.stickers.any { it.matchesQuery(q) }
+        }
+    }
+
+    val exportAllLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/zip")
+    ) { uri ->
+        if (uri != null) viewModel.exportAllBackup(uri)
+    }
+    val importBackupLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) viewModel.importBackup(uri)
+    }
 
     Scaffold(
         floatingActionButton = {
@@ -161,8 +271,54 @@ fun PacksScreen(
         ) {
             StudioTopBar(
                 title = "Sticker Packs",
-                subtitle = "${packs.size} packs • 3–30 stickers required for WhatsApp"
+                subtitle = "${packs.size} packs • 3–30 stickers required for WhatsApp",
+                actions = {
+                    IconButton(
+                        onClick = { importBackupLauncher.launch(arrayOf("application/zip", "application/octet-stream", "*/*")) },
+                        enabled = !backupBusy,
+                        modifier = Modifier.testTag("packs_import_backup_button")
+                    ) {
+                        Icon(Icons.Rounded.FileUpload, contentDescription = "Import pack backup")
+                    }
+                    IconButton(
+                        onClick = {
+                            exportAllLauncher.launch("voice_stickers_backup_${System.currentTimeMillis() % 100000}.zip")
+                        },
+                        enabled = !backupBusy && packs.isNotEmpty(),
+                        modifier = Modifier.testTag("packs_export_backup_button")
+                    ) {
+                        Icon(Icons.Rounded.FileDownload, contentDescription = "Export all packs backup")
+                    }
+                }
             )
+            if (backupBusy) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                    Spacer(Modifier.width(8.dp))
+                    Text("Processing backup archive...", style = MaterialTheme.typography.bodySmall)
+                }
+            }
+            if (!backupMessage.isNullOrBlank()) {
+                Surface(
+                    shape = MaterialTheme.shapes.medium,
+                    color = if (backupError) MaterialTheme.colorScheme.error.copy(alpha = 0.14f) else MaterialTheme.colorScheme.primaryContainer,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 4.dp)
+                        .clickable { viewModel.clearBackupMessage() }
+                ) {
+                    Text(
+                        text = backupMessage.orEmpty(),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (backupError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onPrimaryContainer,
+                        modifier = Modifier.padding(12.dp)
+                    )
+                }
+            }
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
                 LazyColumn(
                     modifier = Modifier
@@ -182,7 +338,20 @@ fun PacksScreen(
                             )
                         }
                     } else {
-                        items(packs, key = { it.id }) { pack ->
+                        item {
+                            OutlinedTextField(
+                                value = packQuery,
+                                onValueChange = { packQuery = it },
+                                placeholder = { Text("Search packs, stickers, or #tags...") },
+                                leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+                                singleLine = true,
+                                shape = RoundedCornerShape(16.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("packs_search_input")
+                            )
+                        }
+                        items(filteredPacks, key = { it.id }) { pack ->
                             Surface(
                                 shape = MaterialTheme.shapes.large,
                                 color = MaterialTheme.colorScheme.surfaceContainer,
@@ -290,6 +459,7 @@ fun PacksScreen(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun PackDetailScreen(
     packId: String,
@@ -300,8 +470,22 @@ fun PackDetailScreen(
 ) {
     BackHandler(onBack = onBack)
     val pack by remember(packId) { viewModel.observePack(packId) }.collectAsStateWithLifecycle(initialValue = null)
+    val allPacks by viewModel.packs.collectAsStateWithLifecycle()
     val allStickers by viewModel.allStickers.collectAsStateWithLifecycle()
+    val backupBusy by viewModel.backupBusy.collectAsStateWithLifecycle()
+    val backupMessage by viewModel.backupMessage.collectAsStateWithLifecycle()
+    val backupError by viewModel.backupError.collectAsStateWithLifecycle()
     var showAddDialog by remember { mutableStateOf(false) }
+    var showEditPackDialog by remember { mutableStateOf(false) }
+    var moveTargetSticker by remember { mutableStateOf<Sticker?>(null) }
+    var detailQuery by remember { mutableStateOf("") }
+    var detailTag by remember { mutableStateOf<String?>(null) }
+
+    val exportSinglePackLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/zip")
+    ) { uri ->
+        if (uri != null) viewModel.exportSinglePackBackup(packId, uri)
+    }
 
     Column(modifier = Modifier.fillMaxSize()) {
         StudioTopBar(
@@ -309,11 +493,41 @@ fun PackDetailScreen(
             subtitle = pack?.let { "${it.stickerCount}/30 stickers • By ${it.publisher}" },
             onBack = onBack,
             actions = {
+                IconButton(
+                    onClick = {
+                        val safeName = (pack?.name ?: "pack").replace(Regex("[^a-zA-Z0-9_-]"), "_").take(24)
+                        exportSinglePackLauncher.launch("${safeName}_backup.zip")
+                    },
+                    enabled = !backupBusy,
+                    modifier = Modifier.testTag("pack_detail_backup_button")
+                ) {
+                    Icon(Icons.Rounded.FileDownload, contentDescription = "Backup pack to ZIP")
+                }
+                IconButton(onClick = { showEditPackDialog = true }) {
+                    Icon(Icons.Rounded.Edit, contentDescription = "Edit pack details")
+                }
                 IconButton(onClick = { showAddDialog = true }) {
                     Icon(Icons.Rounded.Add, contentDescription = "Add sticker to pack")
                 }
             }
         )
+        if (!backupMessage.isNullOrBlank()) {
+            Surface(
+                shape = MaterialTheme.shapes.medium,
+                color = if (backupError) MaterialTheme.colorScheme.error.copy(alpha = 0.14f) else MaterialTheme.colorScheme.primaryContainer,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 4.dp)
+                    .clickable { viewModel.clearBackupMessage() }
+            ) {
+                Text(
+                    text = backupMessage.orEmpty(),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (backupError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onPrimaryContainer,
+                    modifier = Modifier.padding(12.dp)
+                )
+            }
+        }
         val currentPack = pack
         if (currentPack == null) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -354,7 +568,42 @@ fun PackDetailScreen(
                         )
                     }
                 } else {
-                    itemsIndexed(currentPack.stickers, key = { _, s -> s.id }) { idx, sticker ->
+                    val packTags = currentPack.stickers.flatMap { it.tags }.distinctBy { it.lowercase() }.sorted()
+                    val filteredStickers = currentPack.stickers.filter { s ->
+                        s.matchesQuery(detailQuery) &&
+                            (detailTag == null || s.tags.any { it.equals(detailTag, ignoreCase = true) })
+                    }
+                    item {
+                        OutlinedTextField(
+                            value = detailQuery,
+                            onValueChange = { detailQuery = it },
+                            placeholder = { Text("Quick search inside pack...") },
+                            leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+                            singleLine = true,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("pack_detail_search_input")
+                        )
+                    }
+                    if (packTags.isNotEmpty()) {
+                        item {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                packTags.forEach { tag ->
+                                    FilterChip(
+                                        selected = detailTag.equals(tag, ignoreCase = true),
+                                        onClick = { detailTag = if (detailTag == tag) null else tag },
+                                        label = { Text("#$tag") }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    itemsIndexed(filteredStickers, key = { _, s -> s.id }) { idx, sticker ->
+                        val realIdx = currentPack.stickers.indexOfFirst { it.id == sticker.id }.takeIf { it >= 0 } ?: idx
                         Surface(
                             shape = MaterialTheme.shapes.medium,
                             color = MaterialTheme.colorScheme.surfaceContainer,
@@ -380,22 +629,34 @@ fun PackDetailScreen(
                                     Text(sticker.name, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     Text(
                                         text = "${sticker.aspectLabel} • " +
-                                            if (sticker.hasAudio) TimeFormat.formatPrecise(sticker.audioDurationMs) else "No audio",
+                                            (if (sticker.hasAudio) TimeFormat.formatPrecise(sticker.audioDurationMs) else "No audio") +
+                                            (if (sticker.tags.isNotEmpty()) " • " + sticker.tags.take(2).joinToString(" ") { "#$it" } else ""),
                                         style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
                                 IconButton(
-                                    onClick = { viewModel.moveSticker(currentPack, idx, idx - 1) },
-                                    enabled = idx > 0
+                                    onClick = { viewModel.moveSticker(currentPack, realIdx, realIdx - 1) },
+                                    enabled = realIdx > 0
                                 ) {
                                     Icon(Icons.Rounded.ArrowUpward, contentDescription = "Move up")
                                 }
                                 IconButton(
-                                    onClick = { viewModel.moveSticker(currentPack, idx, idx + 1) },
-                                    enabled = idx < currentPack.stickers.lastIndex
+                                    onClick = { viewModel.moveSticker(currentPack, realIdx, realIdx + 1) },
+                                    enabled = realIdx < currentPack.stickers.lastIndex
                                 ) {
                                     Icon(Icons.Rounded.ArrowDownward, contentDescription = "Move down")
+                                }
+                                if (allPacks.size > 1) {
+                                    IconButton(onClick = { moveTargetSticker = sticker }) {
+                                        Icon(
+                                            Icons.AutoMirrored.Rounded.DriveFileMove,
+                                            contentDescription = "Move to another pack",
+                                            tint = MaterialTheme.colorScheme.tertiary
+                                        )
+                                    }
                                 }
                                 IconButton(onClick = { viewModel.removeSticker(currentPack.id, sticker.id) }) {
                                     Icon(
@@ -483,6 +744,66 @@ fun PackDetailScreen(
                 }
             )
         }
+    }
+
+    if (showEditPackDialog) {
+        val current = pack
+        if (current != null) {
+            PackMetadataDialog(
+                title = "Edit Pack Details",
+                initialName = current.name,
+                initialPublisher = current.publisher,
+                onConfirm = { name, pub ->
+                    viewModel.renamePack(current.id, name, pub)
+                    showEditPackDialog = false
+                },
+                onDismiss = { showEditPackDialog = false },
+                onDuplicate = {
+                    viewModel.duplicatePack(current.id)
+                    showEditPackDialog = false
+                },
+                onDelete = {
+                    viewModel.deletePack(current.id)
+                    showEditPackDialog = false
+                    onBack()
+                }
+            )
+        }
+    }
+
+    moveTargetSticker?.let { moving ->
+        val others = allPacks.filter { it.id != packId }
+        AlertDialog(
+            onDismissRequest = { moveTargetSticker = null },
+            title = { Text("Move '${moving.name}'") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Choose destination pack:", style = MaterialTheme.typography.bodySmall)
+                    others.forEach { dest ->
+                        Surface(
+                            onClick = {
+                                viewModel.moveStickerBetweenPacks(packId, dest.id, moving.id)
+                                moveTargetSticker = null
+                            },
+                            shape = MaterialTheme.shapes.small,
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(12.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(dest.name, style = MaterialTheme.typography.titleSmall)
+                                Text("${dest.stickerCount}/30", style = MaterialTheme.typography.bodySmall)
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { moveTargetSticker = null }) { Text("Cancel") }
+            }
+        )
     }
 }
 

@@ -42,13 +42,59 @@ data class Sticker(
     val isAnimated: Boolean,
     val exportStatus: ExportStatus,
     val createdAt: Long,
-    val updatedAt: Long
+    val updatedAt: Long,
+    val stickerShapeId: String = "none",
+    val borderFrameStyleId: String = "solid",
+    val badgePresetId: String = "none",
+    val badgeCustomText: String = "",
+    val badgePositionId: String = "top_right",
+    val captionText: String = "",
+    val captionAnimationId: String = "none",
+    val captionPositionId: String = "bottom",
+    val captionColorArgb: Int = -1,
+    val isFavorite: Boolean = false,
+    val tags: List<String> = emptyList()
 ) {
     val hasAudio: Boolean get() = !audioPath.isNullOrBlank() && audioDurationMs > 0L
     val aspectPreset: AspectRatioPreset get() = AspectRatioPreset.fromId(aspectRatioId)
     val fitMode: FitMode get() = FitMode.fromId(fitModeId)
     val aspectLabel: String
         get() = if (aspectPreset == AspectRatioPreset.CUSTOM) "${customWidth}×${customHeight}" else aspectPreset.label
+
+    fun matchesQuery(rawQuery: String): Boolean {
+        val q = rawQuery.trim()
+        if (q.isEmpty()) return true
+        val cleaned = q.removePrefix("#")
+        return name.contains(q, ignoreCase = true) ||
+            emojis.any { it.contains(q) } ||
+            tags.any { it.contains(cleaned, ignoreCase = true) } ||
+            captionText.contains(q, ignoreCase = true)
+    }
+}
+
+object StickerTags {
+    val PRESETS: List<String> = listOf(
+        "Funny", "Reaction", "Meme", "Greeting", "Friends", "Work", "Hype", "Fail"
+    )
+    const val MAX_TAGS = 8
+    const val MAX_TAG_LENGTH = 20
+
+    fun normalizeTag(raw: String): String =
+        raw.trim().removePrefix("#").replace(Regex("\\s+"), " ").take(MAX_TAG_LENGTH)
+
+    fun parseCsv(csv: String): List<String> {
+        if (csv.isBlank()) return emptyList()
+        val seen = linkedSetOf<String>()
+        csv.split(",", ";", "\n").forEach { token ->
+            val tag = normalizeTag(token)
+            if (tag.isNotEmpty() && seen.size < MAX_TAGS && seen.none { it.equals(tag, ignoreCase = true) }) {
+                seen.add(tag)
+            }
+        }
+        return seen.toList()
+    }
+
+    fun toCsv(tags: List<String>): String = parseCsv(tags.joinToString(",")).joinToString(",")
 }
 
 data class StickerPack(

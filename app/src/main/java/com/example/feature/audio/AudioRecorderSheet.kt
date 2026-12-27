@@ -13,8 +13,11 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.FilterChip
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Delete
@@ -50,12 +53,21 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.core.audio.AudioPreviewPlayer
 import com.example.core.audio.AudioRecorderEngine
+import com.example.core.audio.AudioProcessor
 import com.example.core.audio.PcmBuffer
 import com.example.core.audio.RecordingPhase
+import com.example.core.audio.VoiceEffectParams
+import com.example.core.audio.VoiceEffectPreset
+import com.example.core.audio.VoiceEffectProcessor
 import com.example.core.common.TimeFormat
 import com.example.ui.components.InteractiveWaveformCanvas
+import com.example.core.audio.LoudnessStatus
+import com.example.core.audio.NormalizationTarget
+import com.example.ui.components.MetricBadge
 import com.example.ui.components.StudioPrimaryButton
 import com.example.ui.theme.MonoTimeStyle
+import com.example.ui.theme.StatusSuccess
+import com.example.ui.theme.StatusWarning
 
 /**
  * Modal microphone recorder sheet with:
@@ -64,11 +76,11 @@ import com.example.ui.theme.MonoTimeStyle
  * - Hard 10.00-second ceiling & live waveform bars
  * - Automatic microphone release on dismiss/dispose
  */
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun AudioRecorderSheet(
     previewVolume: Float = 1.0f,
-    onUseRecording: (PcmBuffer) -> Unit,
+    onUseRecording: (PcmBuffer, VoiceEffectParams) -> Unit,
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
@@ -79,6 +91,8 @@ fun AudioRecorderSheet(
     val playState by player.state.collectAsStateWithLifecycle()
 
     var recordedBuffer by remember { mutableStateOf<PcmBuffer?>(null) }
+    var selectedEffect by remember { mutableStateOf(VoiceEffectPreset.NONE) }
+    var autoBalance by remember { mutableStateOf(true) }
     var permissionDeniedMsg by remember { mutableStateOf<String?>(null) }
 
     // Capture buffer automatically if auto-stop hits 10.00s
@@ -172,15 +186,73 @@ fun AudioRecorderSheet(
                 trackColor = MaterialTheme.colorScheme.surfaceContainerHighest
             )
 
+            val recordedPeaks = remember(recordedBuffer, selectedEffect) {
+                val raw = recordedBuffer ?: return@remember null
+                val preview = if (selectedEffect == VoiceEffectPreset.NONE) raw else VoiceEffectProcessor.apply(raw, selectedEffect.toParams())
+                AudioProcessor.extractWaveformPeaks(preview, 72).toList()
+            }
             InteractiveWaveformCanvas(
-                peaks = recState.livePeaks,
-                totalDurationMs = TimeFormat.MAX_AUDIO_DURATION_MS,
+                peaks = recordedPeaks ?: recState.livePeaks,
+                totalDurationMs = recordedBuffer?.durationMs ?: TimeFormat.MAX_AUDIO_DURATION_MS,
                 trimStartMs = 0L,
-                trimEndMs = TimeFormat.MAX_AUDIO_DURATION_MS,
+                trimEndMs = recordedBuffer?.durationMs ?: TimeFormat.MAX_AUDIO_DURATION_MS,
                 playheadMs = playState.positionMs,
                 liveInputLevel = recState.currentLevel,
+                peakHoldLevel = recState.peakHoldLevel,
+                rmsLevel = recState.rmsLevel,
+                isClipping = recState.isClipping,
                 isRecording = recState.phase == RecordingPhase.RECORDING || recState.phase == RecordingPhase.PAUSED
             )
+
+            // Quick voice effect audition chips & auto-balance once recorded
+            if (recordedBuffer != null) {
+                val report = remember(recordedBuffer) {
+                    AudioProcessor.analyzeLoudness(recordedBuffer!!, NormalizationTarget.PUNCHY)
+                }
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    MetricBadge(
+                        label = "${report.status.label} (${report.rmsLabel})",
+                        color = when (report.status) {
+                            LoudnessStatus.VERY_QUIET, LoudnessStatus.QUIET, LoudnessStatus.CLIPPING -> StatusWarning
+                            LoudnessStatus.BALANCED -> StatusSuccess
+                            else -> MaterialTheme.colorScheme.primary
+                        }
+                    )
+                    FilterChip(
+                        selected = autoBalance,
+                        onClick = { autoBalance = !autoBalance; player.stop() },
+                        label = { Text(if (autoBalance) "Auto-Balance ON" else "Auto-Balance") },
+                        modifier = Modifier.testTag("recorder_auto_balance_chip")
+                    )
+                }
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    listOf(
+                        VoiceEffectPreset.NONE,
+                        VoiceEffectPreset.CHIPMUNK,
+                        VoiceEffectPreset.DEEP,
+                        VoiceEffectPreset.ECHO,
+                        VoiceEffectPreset.ROBOT,
+                        VoiceEffectPreset.MEGAPHONE
+                    ).forEach { preset ->
+                        FilterChip(
+                            selected = selectedEffect == preset,
+                            onClick = {
+                                selectedEffect = preset
+                                player.stop()
+                            },
+                            label = { Text(preset.shortLabel) },
+                            modifier = Modifier.testTag("recorder_effect_${preset.id}")
+                        )
+                    }
+                }
+            }
 
             val errorText = permissionDeniedMsg ?: recState.errorMessage
             if (!errorText.isNullOrBlank()) {
@@ -221,7 +293,9 @@ fun AudioRecorderSheet(
                                 if (playState.isPlaying) {
                                     player.stop()
                                 } else {
-                                    player.play(scope, buf, previewVolume)
+                                    val balanced = if (autoBalance) AudioProcessor.autoNormalize(buf, NormalizationTarget.PUNCHY) else buf
+                                    val preview = if (selectedEffect == VoiceEffectPreset.NONE) balanced else VoiceEffectProcessor.apply(balanced, selectedEffect.toParams())
+                                    player.play(scope, preview, previewVolume)
                                 }
                             },
                             modifier = Modifier
@@ -353,7 +427,8 @@ fun AudioRecorderSheet(
                     onClick = {
                         val buf = recordedBuffer ?: return@StudioPrimaryButton
                         player.stop()
-                        onUseRecording(buf)
+                        val balanced = if (autoBalance) AudioProcessor.autoNormalize(buf, NormalizationTarget.PUNCHY) else buf
+                        onUseRecording(balanced, selectedEffect.toParams())
                     },
                     modifier = Modifier
                         .weight(1f)

@@ -24,6 +24,12 @@ interface StickerDao {
     @Query("UPDATE stickers SET exportStatus = :status, updatedAt = :updatedAt WHERE id = :id")
     suspend fun updateStatus(id: String, status: String, updatedAt: Long)
 
+    @Query("UPDATE stickers SET isFavorite = :favorite, updatedAt = :updatedAt WHERE id = :id")
+    suspend fun setFavorite(id: String, favorite: Boolean, updatedAt: Long)
+
+    @Query("SELECT * FROM stickers WHERE audioPath IS NOT NULL AND audioDurationMs > 0 ORDER BY isFavorite DESC, updatedAt DESC LIMIT :limit")
+    suspend fun getTopWidgetStickers(limit: Int = 4): List<StickerEntity>
+
     @Query("DELETE FROM stickers WHERE id = :id")
     suspend fun deleteById(id: String)
 

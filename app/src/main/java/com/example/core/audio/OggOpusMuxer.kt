@@ -125,19 +125,68 @@ object OggOpusMuxer {
             // Page 1: OpusTags
             fos.write(buildOggPage(buildOpusTags("VoiceStickerStudio"), 0L, serial, pageSeq++, 0))
 
-            // Audio packets grouped into Ogg pages (continuous 48kHz granule positions)
+            // Audio packets grouped into Ogg pages (exact RFC 7845 48 kHz granule positions)
             var granule = PRE_SKIP.toLong()
             val maxPacketsPerPage = 25
             var index = 0
             while (index < packets.size) {
                 val end = minOf(index + maxPacketsPerPage, packets.size)
                 val pagePackets = packets.subList(index, end)
-                granule += pagePackets.size.toLong() * FRAME_SAMPLES_20MS.toLong()
+                for (pkt in pagePackets) {
+                    granule += computeOpusPacketDurationSamples(pkt).toLong()
+                }
                 val flags = if (end == packets.size) OGG_HEADER_EOS else 0
                 fos.write(buildOggPageMulti(pagePackets, granule, serial, pageSeq++, flags))
                 index = end
             }
         }
+    }
+
+    /**
+     * Parses RFC 6716 Opus packet TOC byte to determine exact packet duration in 48 kHz samples.
+     * Falls back to 960 samples (20 ms) if packet is empty or malformed.
+     */
+    fun computeOpusPacketDurationSamples(packet: ByteArray): Int {
+        if (packet.isEmpty()) return FRAME_SAMPLES_20MS
+        val toc = packet[0].toInt() and 0xFF
+        val config = (toc ushr 3) and 0x1F
+        val code = toc and 0x03
+        val frameSamples = when {
+            config < 12 -> when (config % 4) { // SILK-only: 10/20/40/60 ms
+                0 -> 480
+                1 -> 960
+                2 -> 1920
+                else -> 2880
+            }
+            config < 16 -> if (config % 2 == 0) 480 else 960 // Hybrid: 10/20 ms
+            else -> when (config % 4) { // CELT-only: 2.5/5/10/20 ms
+                0 -> 120
+                1 -> 240
+                2 -> 480
+                else -> 960
+            }
+        }
+        val frameCount = when (code) {
+            0 -> 1
+            1, 2 -> 2
+            else -> if (packet.size >= 2) (packet[1].toInt() and 0x3F).coerceAtLeast(1) else 1
+        }
+        return frameSamples * frameCount
+    }
+
+    /** Quick magic-byte check confirming an `.opus` file is a real Ogg/Opus container. */
+    fun isValidOggOpusFile(file: File): Boolean {
+        if (!file.exists() || file.length() < 47L) return false
+        return runCatching {
+            val header = ByteArray(minOf(128, file.length().toInt()))
+            file.inputStream().use { it.read(header) }
+            val startsWithOggS = header[0] == 'O'.code.toByte() &&
+                header[1] == 'g'.code.toByte() &&
+                header[2] == 'g'.code.toByte() &&
+                header[3] == 'S'.code.toByte()
+            val text = String(header, Charsets.ISO_8859_1)
+            startsWithOggS && text.contains("OpusHead")
+        }.getOrDefault(false)
     }
 
     private fun buildOpusHead(channels: Int, preSkip: Int): ByteArray {

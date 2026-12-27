@@ -9,18 +9,34 @@ import androidx.lifecycle.viewModelScope
 import com.example.core.audio.AudioDecoder
 import com.example.core.audio.AudioEditParams
 import com.example.core.audio.AudioEncoder
+import com.example.core.audio.AudioLoudnessReport
 import com.example.core.audio.AudioPreviewPlayer
 import com.example.core.audio.AudioProcessor
 import com.example.core.audio.DurationValidationResult
 import com.example.core.audio.ExportAudioFormat
+import com.example.core.audio.NormalizationTarget
 import com.example.core.audio.PcmBuffer
+import com.example.core.audio.SfxPlacement
+import com.example.core.audio.SoundEffectLibrary
+import com.example.core.audio.SoundEffectMix
+import com.example.core.audio.SoundEffectType
+import com.example.core.audio.SpeechTranscriber
+import com.example.core.audio.TranscriptionState
 import com.example.core.audio.TrimHandle
+import com.example.core.audio.VoiceEffectParams
+import com.example.core.audio.VoiceEffectProcessor
 import com.example.core.audio.WavCodec
 import com.example.core.common.AspectRatioPreset
 import com.example.core.common.FileUtils
 import com.example.core.common.FitMode
 import com.example.core.common.TimeFormat
+import com.example.core.image.BadgePosition
+import com.example.core.image.BadgePresetStyle
+import com.example.core.image.BorderFrameStyle
+import com.example.core.image.CaptionAnimationStyle
+import com.example.core.image.CaptionPosition
 import com.example.core.image.StickerImageProcessor
+import com.example.core.image.StickerShape
 import com.example.core.image.VideoFrameExtractor
 import com.example.core.image.VisualTransform
 import com.example.core.storage.MediaStorageManager
@@ -32,6 +48,8 @@ import com.example.domain.model.AudioClip
 import com.example.domain.model.ExportStatus
 import com.example.domain.model.Sticker
 import com.example.domain.model.StickerPack
+import com.example.domain.model.StickerTags
+import com.example.widget.VoiceStickerWidgetProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -70,6 +88,9 @@ data class EditorUiState(
     val canUndo: Boolean = false,
     val canRedo: Boolean = false,
     val isBusy: Boolean = false,
+    val isFavorite: Boolean = false,
+    val tags: List<String> = emptyList(),
+    val loudnessReport: AudioLoudnessReport? = null,
     val statusMessage: String? = null,
     val errorMessage: String? = null,
     val savedStickerId: String? = null
@@ -95,7 +116,8 @@ class EditorViewModel(
     private val audioRepository: AudioRepository,
     private val audioDecoder: AudioDecoder,
     private val storage: MediaStorageManager,
-    private val settingsStore: SettingsStore
+    private val settingsStore: SettingsStore,
+    private val speechTranscriber: SpeechTranscriber = SpeechTranscriber(context)
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(EditorUiState())
@@ -108,6 +130,7 @@ class EditorViewModel(
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val previewPlayer = AudioPreviewPlayer()
+    val transcriptionState: StateFlow<TranscriptionState> = speechTranscriber.state
 
     private val undoStack = ArrayDeque<EditorSnapshot>()
     private val redoStack = ArrayDeque<EditorSnapshot>()
@@ -160,7 +183,16 @@ class EditorViewModel(
             bgTolerance = sticker.bgTolerance,
             borderWidthPx = sticker.borderWidthPx,
             borderColorArgb = sticker.borderColorArgb,
-            cropToSquareOnExport = sticker.cropToSquareOnExport
+            cropToSquareOnExport = sticker.cropToSquareOnExport,
+            stickerShape = StickerShape.fromId(sticker.stickerShapeId),
+            borderFrameStyle = BorderFrameStyle.fromId(sticker.borderFrameStyleId),
+            badgePreset = BadgePresetStyle.fromId(sticker.badgePresetId),
+            badgeCustomText = sticker.badgeCustomText,
+            badgePosition = BadgePosition.fromId(sticker.badgePositionId),
+            captionText = sticker.captionText,
+            captionAnimation = CaptionAnimationStyle.fromId(sticker.captionAnimationId),
+            captionPosition = CaptionPosition.fromId(sticker.captionPositionId),
+            captionColorArgb = sticker.captionColorArgb
         )
         var rawBuffer: PcmBuffer? = null
         var peaks: List<Float> = emptyList()
@@ -190,6 +222,10 @@ class EditorViewModel(
             rawAudioBuffer = rawBuffer,
             waveformPeaks = peaks,
             audioParams = params,
+            isFavorite = sticker.isFavorite,
+            tags = sticker.tags,
+            loudnessReport = rawBuffer?.let { AudioProcessor.analyzeLoudness(it, params.normalizationTarget) },
+            peakDbfsLabel = rawBuffer?.let { AudioProcessor.formatDbfs(AudioProcessor.computePeakLevel(it)) } ?: "-∞ dB",
             isBusy = false
         )
         rerenderPreview()
@@ -281,10 +317,11 @@ class EditorViewModel(
         }
     }
 
-    fun attachRecordedAudio(buffer: PcmBuffer) {
+    fun attachRecordedAudio(buffer: PcmBuffer, initialEffect: VoiceEffectParams = VoiceEffectParams()) {
         pushUndo()
-        val peaks = AudioProcessor.extractWaveformPeaks(buffer, 72).toList()
-        val peakDb = AudioProcessor.formatDbfs(AudioProcessor.computePeakLevel(buffer))
+        val displayBuf = if (initialEffect.isActive) VoiceEffectProcessor.apply(buffer, initialEffect) else buffer
+        val peaks = AudioProcessor.extractWaveformPeaks(displayBuf, 72).toList()
+        val report = AudioProcessor.analyzeLoudness(displayBuf, _uiState.value.audioParams.normalizationTarget)
         val clamped = AudioProcessor.clampTrimWindow(
             proposedStartMs = 0L,
             proposedEndMs = buffer.durationMs,
@@ -294,13 +331,23 @@ class EditorViewModel(
         )
         _uiState.value = _uiState.value.copy(
             audioClipId = null,
-            audioLabel = "Recorded voice",
+            audioLabel = if (initialEffect.isActive) "Recorded voice • ${initialEffect.preset.shortLabel}" else "Recorded voice",
             rawAudioBuffer = buffer,
             waveformPeaks = peaks,
-            peakDbfsLabel = peakDb,
+            peakDbfsLabel = report.peakLabel,
+            loudnessReport = report,
             trimAlertMessage = if (clamped.wasClamped) clamped.alertMessage else null,
-            audioParams = AudioEditParams(trimStartMs = clamped.startMs, trimEndMs = clamped.endMs),
-            statusMessage = "Recording attached (${TimeFormat.formatPrecise(buffer.durationMs)})."
+            audioParams = AudioEditParams(
+                trimStartMs = clamped.startMs,
+                trimEndMs = clamped.endMs,
+                voiceEffect = initialEffect,
+                soundEffects = _uiState.value.audioParams.soundEffects
+            ),
+            statusMessage = if (report.needsBoost) {
+                "Recording is quiet (${report.rmsLabel}) — tap Auto-Balance for louder WhatsApp audio."
+            } else {
+                "Recording attached (${TimeFormat.formatPrecise(buffer.durationMs)})."
+            }
         )
     }
 
@@ -316,7 +363,7 @@ class EditorViewModel(
                 }
             }.onSuccess { (name, pcm, peaks) ->
                 pushUndo()
-                val peakDb = AudioProcessor.formatDbfs(AudioProcessor.computePeakLevel(pcm))
+                val report = AudioProcessor.analyzeLoudness(pcm, _uiState.value.audioParams.normalizationTarget)
                 val clamped = AudioProcessor.clampTrimWindow(
                     proposedStartMs = 0L,
                     proposedEndMs = pcm.durationMs,
@@ -329,14 +376,19 @@ class EditorViewModel(
                     audioLabel = name,
                     rawAudioBuffer = pcm,
                     waveformPeaks = peaks,
-                    peakDbfsLabel = peakDb,
+                    peakDbfsLabel = report.peakLabel,
+                    loudnessReport = report,
                     trimAlertMessage = if (clamped.wasClamped) clamped.alertMessage else null,
-                    audioParams = AudioEditParams(trimStartMs = clamped.startMs, trimEndMs = clamped.endMs),
+                    audioParams = AudioEditParams(
+                        trimStartMs = clamped.startMs,
+                        trimEndMs = clamped.endMs,
+                        soundEffects = _uiState.value.audioParams.soundEffects
+                    ),
                     isBusy = false,
-                    statusMessage = if (clamped.wasClamped) {
-                        "Audio is ${TimeFormat.formatPrecise(pcm.durationMs)} — auto-clamped to 00:10.00 for WhatsApp."
-                    } else {
-                        "Audio attached (${TimeFormat.formatPrecise(pcm.durationMs)})."
+                    statusMessage = when {
+                        clamped.wasClamped -> "Audio is ${TimeFormat.formatPrecise(pcm.durationMs)} — auto-clamped to 00:10.00 for WhatsApp."
+                        report.needsBoost -> "Imported audio is quiet (${report.rmsLabel}) — tap Auto-Balance."
+                        else -> "Audio attached (${TimeFormat.formatPrecise(pcm.durationMs)})."
                     }
                 )
             }.onFailure { err ->
@@ -400,9 +452,51 @@ class EditorViewModel(
         _uiState.value = _uiState.value.copy(emojisText = value.take(24))
     }
 
+    fun toggleTag(tag: String) {
+        val normalized = StickerTags.normalizeTag(tag)
+        if (normalized.isEmpty()) return
+        val current = _uiState.value.tags
+        val exists = current.any { it.equals(normalized, ignoreCase = true) }
+        val updated = if (exists) {
+            current.filterNot { it.equals(normalized, ignoreCase = true) }
+        } else if (current.size < StickerTags.MAX_TAGS) {
+            current + normalized
+        } else {
+            current
+        }
+        _uiState.value = _uiState.value.copy(tags = updated)
+    }
+
+    fun addCustomTag(raw: String) {
+        val normalized = StickerTags.normalizeTag(raw)
+        if (normalized.isEmpty()) return
+        val current = _uiState.value.tags
+        if (current.any { it.equals(normalized, ignoreCase = true) } || current.size >= StickerTags.MAX_TAGS) return
+        _uiState.value = _uiState.value.copy(tags = current + normalized)
+    }
+
+    fun removeTag(tag: String) {
+        _uiState.value = _uiState.value.copy(
+            tags = _uiState.value.tags.filterNot { it.equals(tag, ignoreCase = true) }
+        )
+    }
+
     fun toggleWhatsAppGuide() {
         _uiState.value = _uiState.value.copy(showWhatsAppGuide = !_uiState.value.showWhatsAppGuide)
         rerenderPreview()
+    }
+
+    fun toggleFavorite() {
+        val next = !_uiState.value.isFavorite
+        _uiState.value = _uiState.value.copy(
+            isFavorite = next,
+            statusMessage = if (next) "Pinned to widget favorites." else "Removed from widget favorites."
+        )
+        val id = _uiState.value.stickerId ?: return
+        viewModelScope.launch {
+            stickerRepository.setFavorite(id, next)
+            VoiceStickerWidgetProvider.refreshAllWidgets(context)
+        }
     }
 
     fun updateTransform(recordUndo: Boolean = true, transformBlock: (VisualTransform) -> VisualTransform) {
@@ -472,8 +566,10 @@ class EditorViewModel(
 
     fun updateAudioParams(recordUndo: Boolean = false, block: (AudioEditParams) -> AudioEditParams) {
         if (recordUndo) pushUndo()
-        val rawDuration = _uiState.value.rawAudioBuffer?.durationMs ?: 0L
-        val next = block(_uiState.value.audioParams)
+        val raw = _uiState.value.rawAudioBuffer
+        val rawDuration = raw?.durationMs ?: 0L
+        val prev = _uiState.value.audioParams
+        val next = block(prev)
         val clamped = AudioProcessor.clampTrimWindow(
             proposedStartMs = next.trimStartMs,
             proposedEndMs = next.trimEndMs,
@@ -481,10 +577,113 @@ class EditorViewModel(
             activeHandle = TrimHandle.END,
             autoClampToLimit = _uiState.value.autoClampTo10s
         )
+        val updatedParams = next.copy(trimStartMs = clamped.startMs, trimEndMs = clamped.endMs)
         _uiState.value = _uiState.value.copy(
-            audioParams = next.copy(trimStartMs = clamped.startMs, trimEndMs = clamped.endMs),
+            audioParams = updatedParams,
             trimAlertMessage = clamped.alertMessage
         )
+        if (raw != null && (
+                prev.voiceEffect != updatedParams.voiceEffect ||
+                    prev.normalize != updatedParams.normalize ||
+                    prev.normalizationTarget != updatedParams.normalizationTarget ||
+                    prev.soundEffects != updatedParams.soundEffects
+                )
+        ) {
+            refreshEffectWaveform(raw, updatedParams)
+        }
+    }
+
+    fun applyAutoBalance(target: NormalizationTarget = _uiState.value.audioParams.normalizationTarget) {
+        val raw = _uiState.value.rawAudioBuffer ?: return
+        pushUndo()
+        val before = AudioProcessor.analyzeLoudness(
+            AudioProcessor.trim(raw, _uiState.value.audioParams.trimStartMs, _uiState.value.audioParams.trimEndMs),
+            target
+        )
+        val nextParams = _uiState.value.audioParams.copy(
+            normalize = true,
+            normalizationTarget = target,
+            volume = 1.0f
+        )
+        _uiState.value = _uiState.value.copy(
+            audioParams = nextParams,
+            statusMessage = "Auto-balanced to ${target.label} (${String.format(Locale.US, "%+.1f dB", before.recommendedGainDb)})."
+        )
+        refreshEffectWaveform(raw, nextParams)
+    }
+
+    fun previewSoundEffect(type: SoundEffectType) {
+        viewModelScope.launch {
+            val settings = settingsStore.settingsFlow.first()
+            val sfxBuf = withContext(Dispatchers.Default) {
+                SoundEffectLibrary.synthesize(type, AudioProcessor.TARGET_SAMPLE_RATE)
+            }
+            previewPlayer.play(viewModelScope, sfxBuf, settings.previewVolume)
+        }
+    }
+
+    fun addSoundEffectMix(type: SoundEffectType, placement: SfxPlacement) {
+        val state = _uiState.value
+        val raw = state.rawAudioBuffer ?: return
+        pushUndo()
+        val trimmedLen = state.selectedAudioDurationMs
+        val offsetMs = when (placement) {
+            SfxPlacement.START -> 0L
+            SfxPlacement.END -> (trimmedLen - type.durationMs / 2L).coerceIn(0L, (TimeFormat.MAX_AUDIO_DURATION_MS - 300L).coerceAtLeast(0L))
+            SfxPlacement.PLAYHEAD -> previewPlayer.state.value.positionMs.coerceIn(0L, trimmedLen)
+        }
+        val nextList = (state.audioParams.soundEffects + SoundEffectMix(type = type, offsetMs = offsetMs, gain = 0.72f)).takeLast(6)
+        val nextParams = state.audioParams.copy(soundEffects = nextList)
+        _uiState.value = state.copy(
+            audioParams = nextParams,
+            statusMessage = "Mixed ${type.label} at ${TimeFormat.formatPrecise(offsetMs)}."
+        )
+        refreshEffectWaveform(raw, nextParams)
+    }
+
+    fun updateSoundEffectGain(mixId: String, gain: Float) {
+        val raw = _uiState.value.rawAudioBuffer ?: return
+        val nextList = _uiState.value.audioParams.soundEffects.map {
+            if (it.id == mixId) it.copy(gain = gain.coerceIn(0.1f, 1.4f)) else it
+        }
+        val nextParams = _uiState.value.audioParams.copy(soundEffects = nextList)
+        _uiState.value = _uiState.value.copy(audioParams = nextParams)
+        refreshEffectWaveform(raw, nextParams)
+    }
+
+    fun removeSoundEffectMix(mixId: String) {
+        val raw = _uiState.value.rawAudioBuffer ?: return
+        pushUndo()
+        val nextList = _uiState.value.audioParams.soundEffects.filterNot { it.id == mixId }
+        val nextParams = _uiState.value.audioParams.copy(soundEffects = nextList)
+        _uiState.value = _uiState.value.copy(audioParams = nextParams)
+        refreshEffectWaveform(raw, nextParams)
+    }
+
+    private fun refreshEffectWaveform(raw: PcmBuffer, params: AudioEditParams) {
+        viewModelScope.launch {
+            val (peaks, report) = withContext(Dispatchers.Default) {
+                val preview = AudioProcessor.applyEdits(raw, params)
+                AudioProcessor.extractWaveformPeaks(preview, 72).toList() to
+                    AudioProcessor.analyzeLoudness(preview, params.normalizationTarget)
+            }
+            _uiState.value = _uiState.value.copy(
+                waveformPeaks = peaks,
+                peakDbfsLabel = report.peakLabel,
+                loudnessReport = report
+            )
+        }
+    }
+
+    fun createPackAndSaveSticker(
+        packName: String,
+        publisher: String = "Voice Sticker Studio",
+        onSaved: (String) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            val created = packRepository.createPack(packName.trim().ifBlank { "My Voice Pack" }, publisher.ifBlank { "Voice Sticker Studio" })
+            saveSticker(asDraft = false, targetPackId = created.id, onSaved = onSaved)
+        }
     }
 
     fun clampAudioToTenSeconds() {
@@ -570,6 +769,60 @@ class EditorViewModel(
         rerenderPreview()
     }
 
+    fun transcribeAttachedAudio(onNeedMicFallback: () -> Unit) {
+        val raw = _uiState.value.rawAudioBuffer
+        if (raw == null) {
+            onNeedMicFallback()
+            return
+        }
+        viewModelScope.launch {
+            val wavFile = withContext(Dispatchers.IO) {
+                val trimmed = AudioProcessor.applyEdits(raw, _uiState.value.audioParams, targetRate = 16_000)
+                val tmp = storage.createTempFile("stt", "wav")
+                WavCodec.write(trimmed, tmp)
+                tmp
+            }
+            speechTranscriber.transcribeWavFileIfSupported(
+                wavFile = wavFile,
+                sampleRate = 16_000,
+                onResult = { text ->
+                    applyTranscribedCaption(text)
+                    wavFile.delete()
+                },
+                onUnsupported = {
+                    wavFile.delete()
+                    onNeedMicFallback()
+                }
+            )
+        }
+    }
+
+    fun startMicDictation() {
+        speechTranscriber.startMicrophoneTranscription { text ->
+            applyTranscribedCaption(text)
+        }
+    }
+
+    fun stopTranscription() {
+        speechTranscriber.stop()
+    }
+
+    private fun applyTranscribedCaption(rawText: String) {
+        val cleaned = rawText.trim().take(120)
+        if (cleaned.isEmpty()) return
+        pushUndo()
+        val current = _uiState.value.transform
+        val anim = if (current.captionAnimation == CaptionAnimationStyle.NONE) {
+            CaptionAnimationStyle.POP
+        } else {
+            current.captionAnimation
+        }
+        _uiState.value = _uiState.value.copy(
+            transform = current.copy(captionText = cleaned, captionAnimation = anim),
+            statusMessage = "Auto-caption added from speech!"
+        )
+    }
+
     private fun rerenderPreview() {
         val src = _uiState.value.sourceBitmap ?: return
         val transform = _uiState.value.transform
@@ -577,10 +830,11 @@ class EditorViewModel(
         viewModelScope.launch {
             val rendered = withContext(Dispatchers.Default) {
                 runCatching {
+                    // Omit static baked caption during live preview so AnimatedCaptionOverlay renders crisply
                     if (showWa) {
-                        StickerImageProcessor.renderWhatsAppSticker(src, transform)
+                        StickerImageProcessor.renderWhatsAppSticker(src, transform, includeStaticCaption = false)
                     } else {
-                        StickerImageProcessor.renderInternalCanvas(src, transform)
+                        StickerImageProcessor.renderInternalCanvas(src, transform, includeStaticCaption = false)
                     }
                 }.getOrNull()
             }
@@ -736,7 +990,18 @@ class EditorViewModel(
                         isAnimated = false,
                         exportStatus = status,
                         createdAt = now,
-                        updatedAt = now
+                        updatedAt = now,
+                        stickerShapeId = state.transform.stickerShape.id,
+                        borderFrameStyleId = state.transform.borderFrameStyle.id,
+                        badgePresetId = state.transform.badgePreset.id,
+                        badgeCustomText = state.transform.badgeCustomText,
+                        badgePositionId = state.transform.badgePosition.id,
+                        captionText = state.transform.captionText,
+                        captionAnimationId = state.transform.captionAnimation.id,
+                        captionPositionId = state.transform.captionPosition.id,
+                        captionColorArgb = state.transform.captionColorArgb,
+                        isFavorite = state.isFavorite,
+                        tags = state.tags
                     )
                     stickerRepository.save(sticker)
 
@@ -746,6 +1011,7 @@ class EditorViewModel(
                     stickerId
                 }
             }.onSuccess { id ->
+                VoiceStickerWidgetProvider.refreshAllWidgets(context)
                 _uiState.value = _uiState.value.copy(
                     stickerId = id,
                     savedStickerId = id,
@@ -768,6 +1034,7 @@ class EditorViewModel(
 
     override fun onCleared() {
         previewPlayer.stop()
+        speechTranscriber.stop()
         super.onCleared()
     }
 }

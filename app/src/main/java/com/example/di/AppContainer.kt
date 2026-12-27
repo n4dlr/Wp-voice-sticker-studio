@@ -2,7 +2,9 @@ package com.example.di
 
 import android.content.Context
 import com.example.core.audio.AudioDecoder
+import com.example.core.audio.SpeechTranscriber
 import com.example.core.storage.MediaStorageManager
+import com.example.core.storage.PackBackupManager
 import com.example.core.whatsapp.WhatsAppExportManager
 import com.example.data.database.AppDatabase
 import com.example.data.preferences.SettingsStore
@@ -40,4 +42,12 @@ class AppContainer(context: Context) {
         storage = storageManager,
         audioDecoder = audioDecoder
     )
+    val packBackupManager = PackBackupManager(
+        context = appContext,
+        storage = storageManager,
+        packRepository = packRepository,
+        stickerRepository = stickerRepository,
+        audioRepository = audioRepository
+    )
+    val speechTranscriber = SpeechTranscriber(appContext)
 }

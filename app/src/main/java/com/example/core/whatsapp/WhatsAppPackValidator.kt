@@ -1,6 +1,7 @@
 package com.example.core.whatsapp
 
 import com.example.core.audio.Mp4EdtsStripper
+import com.example.core.audio.OggOpusMuxer
 import com.example.core.common.FileUtils
 import com.example.core.common.TimeFormat
 import java.io.File
@@ -21,7 +22,8 @@ enum class ValidationIssueCode {
     AUDIO_TOO_LARGE,
     AUDIO_M4A_CONTAINS_EDTS,
     INVALID_SOUND_FILENAME,
-    MISSING_AUDIO_FILE
+    MISSING_AUDIO_FILE,
+    CORRUPTED_MEDIA_FILE
 }
 
 data class ValidationIssue(
@@ -77,6 +79,13 @@ object WhatsAppPackValidator {
                     "Pack ID, name, and publisher are required."
                 )
             )
+        } else if (!FileUtils.isSafeFileName(input.identifier) || input.identifier.contains(' ')) {
+            issues.add(
+                ValidationIssue(
+                    ValidationIssueCode.INVALID_PACK_METADATA,
+                    "Pack ID '${input.identifier}' contains invalid characters."
+                )
+            )
         }
 
         if (input.stickers.size < WhatsAppSpec.MIN_STICKERS_PER_PACK) {
@@ -97,20 +106,30 @@ object WhatsAppPackValidator {
         }
 
         val tray = input.trayIconFile
-        if (tray == null || !tray.exists()) {
+        if (tray == null || !tray.exists() || tray.length() <= 0L) {
             issues.add(
                 ValidationIssue(
                     ValidationIssueCode.MISSING_TRAY_ICON,
                     "Pack tray icon (96×96 PNG/WebP) is missing."
                 )
             )
-        } else if (tray.length() > WhatsAppSpec.MAX_TRAY_ICON_BYTES) {
-            issues.add(
-                ValidationIssue(
-                    ValidationIssueCode.TRAY_ICON_TOO_LARGE,
-                    "Tray icon is ${TimeFormat.formatBytes(tray.length())} (max 50 KB)."
+        } else {
+            if (tray.length() > WhatsAppSpec.MAX_TRAY_ICON_BYTES) {
+                issues.add(
+                    ValidationIssue(
+                        ValidationIssueCode.TRAY_ICON_TOO_LARGE,
+                        "Tray icon is ${TimeFormat.formatBytes(tray.length())} (max 50 KB)."
+                    )
                 )
-            )
+            }
+            if (!hasPngMagicBytes(tray) && !hasWebpMagicBytes(tray)) {
+                issues.add(
+                    ValidationIssue(
+                        ValidationIssueCode.CORRUPTED_MEDIA_FILE,
+                        "Tray icon is not a valid PNG or WebP image."
+                    )
+                )
+            }
         }
 
         val hasMixed = input.stickers.any { it.isAnimated != input.isAnimated }
@@ -136,7 +155,7 @@ object WhatsAppPackValidator {
     fun validateSticker(sticker: PackStickerSpecInput): List<ValidationIssue> {
         val issues = mutableListOf<ValidationIssue>()
         val file = sticker.file
-        if (file == null || !file.exists()) {
+        if (file == null || !file.exists() || file.length() <= 0L) {
             issues.add(
                 ValidationIssue(
                     ValidationIssueCode.MISSING_STICKER_FILE,
@@ -151,6 +170,14 @@ object WhatsAppPackValidator {
                     ValidationIssue(
                         ValidationIssueCode.STICKER_NOT_WEBP,
                         "Sticker must be WebP format (got .$ext).",
+                        stickerName = sticker.name
+                    )
+                )
+            } else if (!hasWebpMagicBytes(file)) {
+                issues.add(
+                    ValidationIssue(
+                        ValidationIssueCode.STICKER_NOT_WEBP,
+                        "Sticker file does not contain valid WebP image data.",
                         stickerName = sticker.name
                     )
                 )
@@ -210,7 +237,7 @@ object WhatsAppPackValidator {
                 )
             }
             val soundFile = sticker.soundFile
-            if (soundFile == null || !soundFile.exists()) {
+            if (soundFile == null || !soundFile.exists() || soundFile.length() <= 0L) {
                 issues.add(
                     ValidationIssue(
                         ValidationIssueCode.MISSING_AUDIO_FILE,
@@ -224,6 +251,15 @@ object WhatsAppPackValidator {
                         ValidationIssue(
                             ValidationIssueCode.AUDIO_TOO_LARGE,
                             "Sound file is ${TimeFormat.formatBytes(soundFile.length())} (max 256 KB).",
+                            stickerName = sticker.name
+                        )
+                    )
+                }
+                if (ext == "opus" && !OggOpusMuxer.isValidOggOpusFile(soundFile)) {
+                    issues.add(
+                        ValidationIssue(
+                            ValidationIssueCode.CORRUPTED_MEDIA_FILE,
+                            "Opus audio file does not have a valid Ogg/Opus header.",
                             stickerName = sticker.name
                         )
                     )
@@ -251,5 +287,37 @@ object WhatsAppPackValidator {
         }
 
         return issues
+    }
+
+    fun hasWebpMagicBytes(file: File): Boolean {
+        if (!file.exists() || file.length() < 12L) return false
+        return runCatching {
+            val h = ByteArray(12)
+            file.inputStream().use { if (it.read(h) < 12) return false }
+            h[0] == 'R'.code.toByte() &&
+                h[1] == 'I'.code.toByte() &&
+                h[2] == 'F'.code.toByte() &&
+                h[3] == 'F'.code.toByte() &&
+                h[8] == 'W'.code.toByte() &&
+                h[9] == 'E'.code.toByte() &&
+                h[10] == 'B'.code.toByte() &&
+                h[11] == 'P'.code.toByte()
+        }.getOrDefault(false)
+    }
+
+    fun hasPngMagicBytes(file: File): Boolean {
+        if (!file.exists() || file.length() < 8L) return false
+        return runCatching {
+            val h = ByteArray(8)
+            file.inputStream().use { if (it.read(h) < 8) return false }
+            (h[0].toInt() and 0xFF) == 0x89 &&
+                h[1] == 'P'.code.toByte() &&
+                h[2] == 'N'.code.toByte() &&
+                h[3] == 'G'.code.toByte() &&
+                (h[4].toInt() and 0xFF) == 0x0D &&
+                (h[5].toInt() and 0xFF) == 0x0A &&
+                (h[6].toInt() and 0xFF) == 0x1A &&
+                (h[7].toInt() and 0xFF) == 0x0A
+        }.getOrDefault(false)
     }
 }

@@ -1,6 +1,7 @@
 package com.example
 
 import com.example.core.audio.Mp4EdtsStripper
+import com.example.core.audio.OggOpusMuxer
 import com.example.core.whatsapp.PackSpecInput
 import com.example.core.whatsapp.PackStickerSpecInput
 import com.example.core.whatsapp.ValidationIssueCode
@@ -24,19 +25,36 @@ import java.nio.ByteOrder
 @Config(sdk = [36])
 class WhatsAppValidationAndExportTest {
 
-    private fun tempFile(name: String, bytes: Int): File {
+    private fun tempFile(name: String, bytes: Int, header: ByteArray = ByteArray(0)): File {
         val f = File.createTempFile("vss_wa_", "_$name")
-        f.writeBytes(ByteArray(bytes))
+        val data = ByteArray(bytes)
+        header.copyInto(data, 0, 0, minOf(header.size, data.size))
+        f.writeBytes(data)
         return f
+    }
+
+    private fun pngHeader(): ByteArray =
+        byteArrayOf(0x89.toByte(), 'P'.code.toByte(), 'N'.code.toByte(), 'G'.code.toByte(), 0x0D, 0x0A, 0x1A, 0x0A)
+
+    private fun webpHeader(): ByteArray =
+        byteArrayOf(
+            'R'.code.toByte(), 'I'.code.toByte(), 'F'.code.toByte(), 'F'.code.toByte(),
+            0, 0, 0, 0,
+            'W'.code.toByte(), 'E'.code.toByte(), 'B'.code.toByte(), 'P'.code.toByte()
+        )
+
+    private fun oggOpusHeader(): ByteArray {
+        val prefix = "OggS".toByteArray(Charsets.US_ASCII) + ByteArray(24) + "OpusHead".toByteArray(Charsets.US_ASCII)
+        return prefix
     }
 
     @Test
     fun packValidator_enforcesMinMaxAndSoundConstraints() {
-        val tray = tempFile("tray.png", 10_000)
-        val webp = tempFile("s.webp", 20_000)
-        val sound = tempFile("s.opus", 40_000)
-        val badOgg = tempFile("s.ogg", 20_000)
-        val hugeSound = tempFile("big.opus", 300_000)
+        val tray = tempFile("tray.png", 10_000, pngHeader())
+        val webp = tempFile("s.webp", 20_000, webpHeader())
+        val sound = tempFile("s.opus", 40_000, oggOpusHeader())
+        val badOgg = tempFile("s.ogg", 20_000, oggOpusHeader())
+        val hugeSound = tempFile("big.opus", 300_000, oggOpusHeader())
         try {
             // Too few stickers (<3)
             val tooFew = WhatsAppPackValidator.validatePack(
@@ -82,6 +100,42 @@ class WhatsAppValidationAndExportTest {
         } finally {
             listOf(tray, webp, sound, badOgg, hugeSound).forEach { it.delete() }
         }
+    }
+
+    @Test
+    fun packValidator_rejectsCorruptedHeaders() {
+        val fakeTray = tempFile("tray.png", 5_000)
+        val fakeWebp = tempFile("s.webp", 5_000)
+        val fakeOpus = tempFile("s.opus", 5_000)
+        try {
+            val report = WhatsAppPackValidator.validatePack(
+                PackSpecInput("p_bad", "Bad", "Author", fakeTray, false, (1..3).map {
+                    PackStickerSpecInput("S$it", "s$it.webp", fakeWebp, 512, 512, false, listOf("🎙️"), "s$it.opus", fakeOpus, 2_000L)
+                })
+            )
+            assertFalse(report.isValid)
+            val codes = report.blockingIssues.map { it.code }.toSet()
+            assertTrue(ValidationIssueCode.CORRUPTED_MEDIA_FILE in codes)
+            assertTrue(ValidationIssueCode.STICKER_NOT_WEBP in codes)
+        } finally {
+            listOf(fakeTray, fakeWebp, fakeOpus).forEach { it.delete() }
+        }
+    }
+
+    @Test
+    fun opusPacketDuration_parsesRfc6716TocByteAccurately() {
+        // config=0 (SILK 10ms), code=0 (1 frame) -> 480 samples
+        assertEquals(480, OggOpusMuxer.computeOpusPacketDurationSamples(byteArrayOf(0x00)))
+        // config=1 (SILK 20ms), code=0 (1 frame) -> 960 samples
+        assertEquals(960, OggOpusMuxer.computeOpusPacketDurationSamples(byteArrayOf(0x08)))
+        // config=3 (SILK 60ms), code=1 (2 frames) -> 5760 samples
+        assertEquals(5760, OggOpusMuxer.computeOpusPacketDurationSamples(byteArrayOf(0x19)))
+        // config=14 (Hybrid 10ms), code=0 -> 480 samples
+        assertEquals(480, OggOpusMuxer.computeOpusPacketDurationSamples(byteArrayOf((14 shl 3).toByte())))
+        // config=16 (CELT 2.5ms), code=0 -> 120 samples
+        assertEquals(120, OggOpusMuxer.computeOpusPacketDurationSamples(byteArrayOf((16 shl 3).toByte())))
+        // config=19 (CELT 20ms), code=3 (3 frames in byte[1]) -> 2880 samples
+        assertEquals(2880, OggOpusMuxer.computeOpusPacketDurationSamples(byteArrayOf(((19 shl 3) or 3).toByte(), 3)))
     }
 
     @Test

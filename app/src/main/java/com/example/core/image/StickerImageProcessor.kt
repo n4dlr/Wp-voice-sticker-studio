@@ -42,7 +42,16 @@ data class VisualTransform(
     val bgTolerance: Float = 0.16f,
     val borderWidthPx: Int = 0,
     val borderColorArgb: Int = Color.WHITE,
-    val cropToSquareOnExport: Boolean = false
+    val cropToSquareOnExport: Boolean = false,
+    val stickerShape: StickerShape = StickerShape.NONE,
+    val borderFrameStyle: BorderFrameStyle = BorderFrameStyle.SOLID,
+    val badgePreset: BadgePresetStyle = BadgePresetStyle.NONE,
+    val badgeCustomText: String = "",
+    val badgePosition: BadgePosition = BadgePosition.TOP_RIGHT,
+    val captionText: String = "",
+    val captionAnimation: CaptionAnimationStyle = CaptionAnimationStyle.NONE,
+    val captionPosition: CaptionPosition = CaptionPosition.BOTTOM,
+    val captionColorArgb: Int = Color.WHITE
 ) {
     fun internalCanvas(): CanvasDimensions =
         AspectRatioEngine.computeCanvasDimensions(aspectPreset, customWidth, customHeight, baseEdge = 512)
@@ -128,23 +137,40 @@ object StickerImageProcessor {
      * Renders the user's edited sticker onto its internal canvas dimensions
      * (supporting arbitrary ratios like 16:9, 9:16, 21:9, or custom WxH).
      */
-    fun renderInternalCanvas(source: Bitmap, transform: VisualTransform): Bitmap {
+    fun renderInternalCanvas(
+        source: Bitmap,
+        transform: VisualTransform,
+        includeStaticCaption: Boolean = true
+    ): Bitmap {
         val canvasDims = transform.internalCanvas()
         val working = transformSourceBitmap(source, transform)
-        val result = Bitmap.createBitmap(canvasDims.widthPx, canvasDims.heightPx, Bitmap.Config.ARGB_8888)
+        val w = canvasDims.widthPx
+        val h = canvasDims.heightPx
+        val result = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(result)
+        canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
+
+        val clipInset = if (transform.stickerShape != StickerShape.NONE && transform.borderWidthPx > 0) {
+            (transform.borderWidthPx * 0.85f + 4f).coerceAtMost(minOf(w, h) * 0.14f)
+        } else {
+            0f
+        }
+        val clipPath = StickerOverlayRenderer.buildShapePath(transform.stickerShape, w.toFloat(), h.toFloat(), clipInset)
+
+        canvas.save()
+        if (clipPath != null) {
+            canvas.clipPath(clipPath)
+        }
 
         if (!transform.transparentCanvas && transform.backgroundColorArgb != Color.TRANSPARENT) {
             canvas.drawColor(transform.backgroundColorArgb)
-        } else {
-            canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
         }
 
         val drawRect = AspectRatioEngine.computeDrawRect(
             sourceWidth = working.width,
             sourceHeight = working.height,
-            targetWidth = canvasDims.widthPx,
-            targetHeight = canvasDims.heightPx,
+            targetWidth = w,
+            targetHeight = h,
             fitMode = transform.fitMode,
             scale = transform.scale,
             offsetXFraction = transform.offsetX,
@@ -154,21 +180,65 @@ object StickerImageProcessor {
         val dst = RectF(drawRect.left, drawRect.top, drawRect.right, drawRect.bottom)
         val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
         canvas.drawBitmap(working, null, dst, paint)
+        canvas.restore()
         if (working !== source) working.recycle()
 
-        return if (transform.borderWidthPx > 0) {
+        val framed = if (transform.stickerShape == StickerShape.NONE &&
+            transform.borderFrameStyle == BorderFrameStyle.SOLID &&
+            transform.borderWidthPx > 0 &&
+            transform.transparentCanvas &&
+            transform.removeBackground
+        ) {
+            // Die-cut subject outline for transparent cutout stickers
             applyStickerOutline(result, transform.borderWidthPx, transform.borderColorArgb)
                 .also { if (it !== result) result.recycle() }
         } else {
+            if (transform.borderWidthPx > 0 || transform.borderFrameStyle == BorderFrameStyle.POLAROID) {
+                StickerOverlayRenderer.drawFrameBorder(
+                    canvas = canvas,
+                    width = w.toFloat(),
+                    height = h.toFloat(),
+                    shape = transform.stickerShape,
+                    frameStyle = transform.borderFrameStyle,
+                    borderWidthPx = transform.borderWidthPx,
+                    borderColorArgb = transform.borderColorArgb
+                )
+            }
             result
         }
+
+        val finalCanvas = Canvas(framed)
+        StickerOverlayRenderer.drawBadge(
+            canvas = finalCanvas,
+            width = framed.width.toFloat(),
+            height = framed.height.toFloat(),
+            preset = transform.badgePreset,
+            customText = transform.badgeCustomText,
+            position = transform.badgePosition
+        )
+
+        if (includeStaticCaption && transform.captionText.isNotBlank()) {
+            StickerOverlayRenderer.drawStaticCaption(
+                canvas = finalCanvas,
+                width = framed.width.toFloat(),
+                height = framed.height.toFloat(),
+                text = transform.captionText,
+                position = transform.captionPosition,
+                colorArgb = transform.captionColorArgb
+            )
+        }
+        return framed
     }
 
     /**
      * Renders the final WhatsApp-compliant 512×512 transparent square sticker bitmap.
      */
-    fun renderWhatsAppSticker(source: Bitmap, transform: VisualTransform): Bitmap {
-        val internal = renderInternalCanvas(source, transform)
+    fun renderWhatsAppSticker(
+        source: Bitmap,
+        transform: VisualTransform,
+        includeStaticCaption: Boolean = true
+    ): Bitmap {
+        val internal = renderInternalCanvas(source, transform, includeStaticCaption = includeStaticCaption)
         val size = AspectRatioEngine.WHATSAPP_STICKER_SIZE
         val output = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(output)

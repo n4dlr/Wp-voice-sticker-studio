@@ -20,7 +20,10 @@ class MainActivity : ComponentActivity() {
             val settings by container.settingsStore.settingsFlow.collectAsStateWithLifecycle(
                 initialValue = StudioSettings()
             )
-            VoiceStickerStudioTheme(themeMode = settings.themeMode) {
+            VoiceStickerStudioTheme(
+                themeMode = settings.themeMode,
+                themePalette = settings.themePalette
+            ) {
                 VoiceStickerNavApp(container = container)
             }
         }

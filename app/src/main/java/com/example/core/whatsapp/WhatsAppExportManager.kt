@@ -10,6 +10,8 @@ import com.example.core.audio.AudioEditParams
 import com.example.core.audio.AudioEncoder
 import com.example.core.audio.AudioProcessor
 import com.example.core.audio.ExportAudioFormat
+import com.example.core.audio.Mp4EdtsStripper
+import com.example.core.audio.OggOpusMuxer
 import com.example.core.common.AspectRatioEngine
 import com.example.core.common.FileUtils
 import com.example.core.image.StickerImageProcessor
@@ -25,6 +27,19 @@ import java.io.FileOutputStream
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
+data class ExportDiagnostics(
+    val packId: String,
+    val authority: String,
+    val imageDataVersion: Int,
+    val includeAudio: Boolean,
+    val stickerCount: Int,
+    val soundStickerCount: Int,
+    val trayBytes: Long,
+    val maxWebpBytes: Long,
+    val totalPackBytes: Long,
+    val audioFormats: Set<String>
+)
+
 sealed class ExportPreparationResult {
     data class Ready(
         val packId: String,
@@ -33,17 +48,22 @@ sealed class ExportPreparationResult {
         val manifestJson: String,
         val validationReport: PackValidationReport,
         val warnings: List<String>,
-        val soundStickerCount: Int
+        val soundStickerCount: Int,
+        val includeAudio: Boolean,
+        val diagnostics: ExportDiagnostics
     ) : ExportPreparationResult()
 
     data class Failed(
         val message: String,
-        val validationReport: PackValidationReport? = null
+        val validationReport: PackValidationReport? = null,
+        val warnings: List<String> = emptyList(),
+        val diagnostics: ExportDiagnostics? = null
     ) : ExportPreparationResult()
 }
 
 /**
- * Stages, validates, and exports sticker packs with official WhatsApp Sound Stickers support.
+ * Stages, validates, and exports sticker packs with official WhatsApp Sound Stickers support
+ * AND a universally compatible Visual-Only mode (omits `sticker_sound_file_name`).
  * Also supports exporting a portable `.zip` archive as a transparent alternative workflow.
  */
 class WhatsAppExportManager(
@@ -55,28 +75,48 @@ class WhatsAppExportManager(
     suspend fun stageAndValidatePack(
         pack: StickerPack,
         preferredAudioFormat: ExportAudioFormat,
-        webpQuality: Int = 90
+        webpQuality: Int = 90,
+        includeAudio: Boolean = true,
+        imageDataVersionOverride: Int? = null
     ): ExportPreparationResult = withContext(Dispatchers.IO) {
         val safePackId = FileUtils.sanitizeId(pack.id, "pack")
         val packDir = storage.getPackExportDir(safePackId)
-        // Clear previous staged files so removed stickers don't linger
+        // Clear previous staged files so removed stickers or old sound files don't linger
         packDir.listFiles()?.forEach { it.deleteRecursively() }
 
         val warnings = mutableListOf<String>()
         val stickerInputs = mutableListOf<PackStickerSpecInput>()
         val stickersJson = JSONArray()
+        val audioFormats = linkedSetOf<String>()
         var soundStickerCount = 0
+        var maxWebpBytes = 0L
 
-        // Build tray icon (96×96 PNG ≤ 50 KB)
+        // Build tray icon (96×96 PNG ≤ 50 KB) with reliable fallback across all stickers
         val trayFile = File(packDir, "tray_icon.png")
-        val traySourcePath = pack.trayIconPath ?: pack.stickers.firstOrNull()?.whatsappWebpPath
-            ?: pack.stickers.firstOrNull()?.previewPath
-        if (!traySourcePath.isNullOrBlank() && File(traySourcePath).exists()) {
-            val bmp = BitmapFactory.decodeFile(traySourcePath)
-            if (bmp != null) {
-                StickerImageProcessor.saveTrayIconPng(bmp, trayFile)
-                bmp.recycle()
+        val trayCandidates = buildList {
+            if (!pack.trayIconPath.isNullOrBlank()) add(pack.trayIconPath)
+            pack.stickers.forEach { s ->
+                add(s.whatsappWebpPath)
+                add(s.previewPath)
+                add(s.sourceImagePath)
             }
+        }.distinct()
+        var trayWritten = false
+        for (candidatePath in trayCandidates) {
+            val candidateFile = File(candidatePath)
+            if (!candidateFile.exists() || candidateFile.length() <= 0L) continue
+            val bmp = BitmapFactory.decodeFile(candidateFile.absolutePath) ?: continue
+            val res = StickerImageProcessor.saveTrayIconPng(bmp, trayFile)
+            bmp.recycle()
+            if (res.isSuccess) {
+                trayWritten = true
+                break
+            } else {
+                warnings.add("Tray icon candidate failed: ${res.exceptionOrNull()?.message}")
+            }
+        }
+        if (!trayWritten && pack.stickers.isNotEmpty()) {
+            warnings.add("Could not generate a valid 96×96 tray icon from pack images.")
         }
 
         for ((index, sticker) in pack.stickers.withIndex()) {
@@ -84,55 +124,86 @@ class WhatsAppExportManager(
             val destWebp = File(packDir, webpName)
 
             val srcWebp = File(sticker.whatsappWebpPath)
-            if (srcWebp.exists() && srcWebp.length() <= WhatsAppSpec.MAX_STATIC_STICKER_BYTES) {
-                srcWebp.copyTo(destWebp, overwrite = true)
-            } else {
-                val preview = File(sticker.previewPath)
-                if (preview.exists()) {
-                    val bmp = BitmapFactory.decodeFile(preview.absolutePath)
+            var webpReady = false
+            if (srcWebp.exists() &&
+                srcWebp.length() in 1L..WhatsAppSpec.MAX_STATIC_STICKER_BYTES &&
+                WhatsAppPackValidator.hasWebpMagicBytes(srcWebp)
+            ) {
+                val srcBounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeFile(srcWebp.absolutePath, srcBounds)
+                if (srcBounds.outWidth == WhatsAppSpec.STICKER_WIDTH_PX &&
+                    srcBounds.outHeight == WhatsAppSpec.STICKER_HEIGHT_PX
+                ) {
+                    srcWebp.copyTo(destWebp, overwrite = true)
+                    webpReady = true
+                }
+            }
+            if (!webpReady) {
+                val fallbackImage = listOf(sticker.whatsappWebpPath, sticker.previewPath, sticker.sourceImagePath)
+                    .map { File(it) }
+                    .firstOrNull { it.exists() && it.length() > 0L }
+                if (fallbackImage != null) {
+                    val bmp = BitmapFactory.decodeFile(fallbackImage.absolutePath)
                     if (bmp != null) {
-                        StickerImageProcessor.saveWhatsAppWebP(bmp, destWebp, initialQuality = webpQuality)
+                        val saveRes = StickerImageProcessor.saveWhatsAppWebP(bmp, destWebp, initialQuality = webpQuality)
                         bmp.recycle()
+                        if (saveRes.isFailure) {
+                            warnings.add("${sticker.name}: WebP compression failed (${saveRes.exceptionOrNull()?.message}).")
+                        }
+                    } else {
+                        warnings.add("${sticker.name}: Could not decode image file for WebP export.")
                     }
+                } else {
+                    warnings.add("${sticker.name}: Source image file is missing.")
                 }
             }
 
-            // Encode optional audio clip into WhatsApp-compliant .opus or edts-free .m4a
+            // Encode optional audio clip only when Sound Stickers mode is enabled
             var soundFileName: String? = null
             var soundFile: File? = null
             var soundDurationMs = 0L
 
-            if (sticker.hasAudio && !sticker.audioPath.isNullOrBlank()) {
+            if (includeAudio && sticker.hasAudio && !sticker.audioPath.isNullOrBlank()) {
                 val audioSrc = File(sticker.audioPath)
-                if (audioSrc.exists()) {
+                if (audioSrc.exists() && audioSrc.length() > 0L) {
                     val ext = FileUtils.extractExtension(audioSrc.name)
-                    if (ext in WhatsAppSpec.ALLOWED_SOUND_EXTENSIONS &&
+                    val isDirectOpusOk = ext == "opus" && OggOpusMuxer.isValidOggOpusFile(audioSrc)
+                    val isDirectM4a = ext == "m4a"
+                    if ((isDirectOpusOk || isDirectM4a) &&
                         audioSrc.length() <= WhatsAppSpec.MAX_SOUND_FILE_BYTES &&
                         sticker.audioDurationMs <= WhatsAppSpec.MAX_SOUND_DURATION_MS
                     ) {
                         val safeSound = "sound_${index + 1}_${FileUtils.sanitizeId(sticker.id, "s").take(12)}.$ext"
                         val destSound = File(packDir, safeSound)
                         audioSrc.copyTo(destSound, overwrite = true)
-                        soundFileName = safeSound
-                        soundFile = destSound
-                        soundDurationMs = sticker.audioDurationMs
-                        soundStickerCount++
+                        if (ext == "m4a") {
+                            val stripped = runCatching { Mp4EdtsStripper.stripEdtsInPlace(destSound) }.getOrDefault(false)
+                            if (stripped) {
+                                warnings.add("${sticker.name}: Removed 'edts' edit list from M4A for WhatsApp compatibility.")
+                            }
+                        }
+                        if (destSound.length() <= WhatsAppSpec.MAX_SOUND_FILE_BYTES) {
+                            soundFileName = safeSound
+                            soundFile = destSound
+                            soundDurationMs = sticker.audioDurationMs
+                            audioFormats.add(ext)
+                            soundStickerCount++
+                        } else {
+                            destSound.delete()
+                            warnings.add("${sticker.name}: Audio exceeded 256 KB after copy and was skipped.")
+                        }
                     } else {
                         val decoded = audioDecoder.decodeFile(audioSrc)
                         if (decoded.isSuccess) {
                             val pcm = decoded.getOrThrow()
-                            val safeDuration = pcm.durationMs.coerceAtMost(WhatsAppSpec.MAX_SOUND_DURATION_MS)
-                            val readyPcm = if (pcm.durationMs > WhatsAppSpec.MAX_SOUND_DURATION_MS) {
-                                warnings.add("${sticker.name}: Audio exceeded 10s and was rejected from auto-truncation.")
-                                pcm
+                            if (pcm.durationMs > WhatsAppSpec.MAX_SOUND_DURATION_MS) {
+                                warnings.add("${sticker.name}: Audio exceeds 10s (${pcm.durationMs / 1000.0}s). Trim it in the editor or switch to Visual-Only mode.")
                             } else {
-                                AudioProcessor.applyEdits(
+                                val readyPcm = AudioProcessor.applyEdits(
                                     pcm,
-                                    AudioEditParams(trimStartMs = 0L, trimEndMs = safeDuration),
+                                    AudioEditParams(trimStartMs = 0L, trimEndMs = pcm.durationMs),
                                     targetRate = AudioProcessor.TARGET_SAMPLE_RATE
                                 )
-                            }
-                            if (readyPcm.durationMs <= WhatsAppSpec.MAX_SOUND_DURATION_MS) {
                                 val base = "sound_${index + 1}_${FileUtils.sanitizeId(sticker.id, "s").take(12)}"
                                 val encoded = AudioEncoder.encodeForWhatsApp(
                                     readyPcm,
@@ -145,15 +216,12 @@ class WhatsAppExportManager(
                                     soundFileName = result.file.name
                                     soundFile = result.file
                                     soundDurationMs = result.durationMs
+                                    audioFormats.add(result.format.extension)
                                     soundStickerCount++
                                     result.fallbackNote?.let { if (it !in warnings) warnings.add(it) }
                                 } else {
                                     warnings.add("${sticker.name}: ${encoded.exceptionOrNull()?.message}")
                                 }
-                            } else {
-                                soundFileName = "invalid_${index + 1}.m4a"
-                                soundFile = audioSrc
-                                soundDurationMs = pcm.durationMs
                             }
                         } else {
                             warnings.add("${sticker.name}: Could not decode attached audio (${decoded.exceptionOrNull()?.message}).")
@@ -162,12 +230,16 @@ class WhatsAppExportManager(
                 }
             }
 
+            // Read REAL decoded dimensions (never lie and default to 512)
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             if (destWebp.exists()) BitmapFactory.decodeFile(destWebp.absolutePath, bounds)
-            val widthPx = if (bounds.outWidth > 0) bounds.outWidth else AspectRatioEngine.WHATSAPP_STICKER_SIZE
-            val heightPx = if (bounds.outHeight > 0) bounds.outHeight else AspectRatioEngine.WHATSAPP_STICKER_SIZE
+            val widthPx = bounds.outWidth
+            val heightPx = bounds.outHeight
+            if (destWebp.exists() && destWebp.length() > maxWebpBytes) {
+                maxWebpBytes = destWebp.length()
+            }
 
-            val clampedEmojis = sticker.emojis.take(WhatsAppSpec.MAX_EMOJIS_PER_STICKER).ifEmpty { listOf("🎙️") }
+            val clampedEmojis = StickerContentProvider.sanitizeEmojis(sticker.emojis)
 
             stickerInputs.add(
                 PackStickerSpecInput(
@@ -188,7 +260,7 @@ class WhatsAppExportManager(
                 JSONObject().apply {
                     put("image_file", webpName)
                     put("emojis", JSONArray(clampedEmojis))
-                    put("accessibility_text", sticker.name)
+                    put("accessibility_text", sticker.name.ifBlank { "Sticker" })
                     if (!soundFileName.isNullOrBlank()) {
                         put("sound_file", soundFileName)
                     }
@@ -196,16 +268,31 @@ class WhatsAppExportManager(
             )
         }
 
+        val version = imageDataVersionOverride ?: pack.imageDataVersion
         val manifestJson = buildContentsJson(
             identifier = safePackId,
             name = pack.name,
             publisher = pack.publisher,
             trayFileName = "tray_icon.png",
-            imageDataVersion = pack.imageDataVersion,
+            imageDataVersion = version,
             isAnimated = pack.isAnimated,
             stickers = stickersJson
         )
         File(packDir, "contents.json").writeText(manifestJson)
+
+        val totalPackBytes = packDir.listFiles()?.filter { it.isFile }?.sumOf { it.length() } ?: 0L
+        val diagnostics = ExportDiagnostics(
+            packId = safePackId,
+            authority = BuildConfig.CONTENT_PROVIDER_AUTHORITY,
+            imageDataVersion = version,
+            includeAudio = includeAudio,
+            stickerCount = pack.stickers.size,
+            soundStickerCount = soundStickerCount,
+            trayBytes = if (trayFile.exists()) trayFile.length() else 0L,
+            maxWebpBytes = maxWebpBytes,
+            totalPackBytes = totalPackBytes,
+            audioFormats = audioFormats
+        )
 
         val report = WhatsAppPackValidator.validatePack(
             PackSpecInput(
@@ -221,7 +308,9 @@ class WhatsAppExportManager(
         if (!report.isValid) {
             ExportPreparationResult.Failed(
                 message = report.blockingIssues.firstOrNull()?.message ?: "Pack failed WhatsApp validation.",
-                validationReport = report
+                validationReport = report,
+                warnings = warnings,
+                diagnostics = diagnostics
             )
         } else {
             ExportPreparationResult.Ready(
@@ -231,7 +320,9 @@ class WhatsAppExportManager(
                 manifestJson = manifestJson,
                 validationReport = report,
                 warnings = warnings,
-                soundStickerCount = soundStickerCount
+                soundStickerCount = soundStickerCount,
+                includeAudio = includeAudio,
+                diagnostics = diagnostics
             )
         }
     }

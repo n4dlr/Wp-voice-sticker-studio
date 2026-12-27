@@ -24,6 +24,9 @@ data class RecorderState(
     val maxDurationMs: Long = TimeFormat.MAX_AUDIO_DURATION_MS,
     val livePeaks: List<Float> = emptyList(),
     val currentLevel: Float = 0f,
+    val rmsLevel: Float = 0f,
+    val peakHoldLevel: Float = 0f,
+    val isClipping: Boolean = false,
     val errorMessage: String? = null
 )
 
@@ -89,9 +92,10 @@ class AudioRecorderEngine {
         _state.value = RecorderState(phase = RecordingPhase.RECORDING, maxDurationMs = maxDurationMs)
 
         recordingJob = scope.launch(Dispatchers.IO) {
-            val readBuf = ShortArray(rate / 20) // 50ms slices for smooth waveform
+            val readBuf = ShortArray((rate / 30).coerceAtLeast(256)) // ~33ms slices (30 fps real-time waveform)
             val maxSamples = (maxDurationMs * rate) / 1000L
-            val peaks = ArrayList<Float>(220)
+            val peaks = ArrayList<Float>(120)
+            var peakHold = 0f
             try {
                 recorder.startRecording()
                 while (isActive && isRecording.get() && totalSamplesCaptured < maxSamples) {
@@ -110,20 +114,28 @@ class AudioRecorderEngine {
                                 totalSamplesCaptured += kept
                             }
                             var localPeak = 0
+                            var sumSq = 0.0
                             for (i in 0 until kept) {
-                                val a = abs(slice[i].toInt())
+                                val s = slice[i].toInt()
+                                val a = abs(s)
                                 if (a > localPeak) localPeak = a
+                                sumSq += s.toDouble() * s.toDouble()
                             }
-                            val norm = (localPeak.toFloat() / 24_000f).coerceIn(0.05f, 1f)
+                            val norm = (localPeak.toFloat() / 24_000f).coerceIn(0.04f, 1f)
+                            val rms = (kotlin.math.sqrt(sumSq / kept.toDouble()).toFloat() / 16_000f).coerceIn(0.02f, 1f)
+                            peakHold = maxOf(norm, peakHold * 0.94f)
                             peaks.add(norm)
-                            if (peaks.size > 160) peaks.removeAt(0)
+                            if (peaks.size > 96) peaks.removeAt(0)
                             val elapsed = (totalSamplesCaptured * 1000L) / rate
                             _state.value = RecorderState(
                                 phase = RecordingPhase.RECORDING,
                                 elapsedMs = elapsed.coerceAtMost(maxDurationMs),
                                 maxDurationMs = maxDurationMs,
                                 livePeaks = peaks.toList(),
-                                currentLevel = norm
+                                currentLevel = norm,
+                                rmsLevel = rms,
+                                peakHoldLevel = peakHold,
+                                isClipping = localPeak >= 30_000
                             )
                         }
                     } else if (count < 0) {

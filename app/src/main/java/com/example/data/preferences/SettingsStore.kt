@@ -9,6 +9,8 @@ import androidx.datastore.preferences.preferencesDataStore
 import com.example.core.audio.ExportAudioFormat
 import com.example.core.common.AspectRatioPreset
 import com.example.ui.theme.ThemeMode
+import com.example.ui.theme.ThemePalette
+import com.example.ui.theme.WorkspaceWavePattern
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
@@ -16,6 +18,8 @@ private val Context.studioDataStore by preferencesDataStore(name = "studio_setti
 
 data class StudioSettings(
     val themeMode: ThemeMode = ThemeMode.DARK,
+    val themePalette: ThemePalette = ThemePalette.MINT_STUDIO,
+    val workspaceWavePattern: WorkspaceWavePattern = WorkspaceWavePattern.SINE_WAVES,
     val defaultAspectRatio: AspectRatioPreset = AspectRatioPreset.SQUARE,
     val exportWebpQuality: Int = 90,
     val preferredAudioFormat: ExportAudioFormat = ExportAudioFormat.OPUS,
@@ -27,6 +31,8 @@ class SettingsStore(private val context: Context) {
 
     private object Keys {
         val THEME_MODE = stringPreferencesKey("theme_mode")
+        val THEME_PALETTE = stringPreferencesKey("theme_palette")
+        val WAVE_PATTERN = stringPreferencesKey("workspace_wave_pattern")
         val DEFAULT_RATIO = stringPreferencesKey("default_ratio")
         val WEBP_QUALITY = intPreferencesKey("webp_quality")
         val AUDIO_FORMAT = stringPreferencesKey("audio_format")
@@ -38,6 +44,8 @@ class SettingsStore(private val context: Context) {
         StudioSettings(
             themeMode = runCatching { ThemeMode.valueOf(prefs[Keys.THEME_MODE] ?: "DARK") }
                 .getOrDefault(ThemeMode.DARK),
+            themePalette = ThemePalette.fromId(prefs[Keys.THEME_PALETTE] ?: "mint_studio"),
+            workspaceWavePattern = WorkspaceWavePattern.fromId(prefs[Keys.WAVE_PATTERN] ?: "sine_waves"),
             defaultAspectRatio = AspectRatioPreset.fromId(prefs[Keys.DEFAULT_RATIO] ?: "1:1"),
             exportWebpQuality = (prefs[Keys.WEBP_QUALITY] ?: 90).coerceIn(50, 95),
             preferredAudioFormat = ExportAudioFormat.fromExt(prefs[Keys.AUDIO_FORMAT] ?: "opus"),
@@ -49,6 +57,14 @@ class SettingsStore(private val context: Context) {
 
     suspend fun setThemeMode(mode: ThemeMode) {
         context.studioDataStore.edit { it[Keys.THEME_MODE] = mode.name }
+    }
+
+    suspend fun setThemePalette(palette: ThemePalette) {
+        context.studioDataStore.edit { it[Keys.THEME_PALETTE] = palette.id }
+    }
+
+    suspend fun setWorkspaceWavePattern(pattern: WorkspaceWavePattern) {
+        context.studioDataStore.edit { it[Keys.WAVE_PATTERN] = pattern.id }
     }
 
     suspend fun setDefaultAspectRatio(preset: AspectRatioPreset) {

@@ -17,6 +17,19 @@ import kotlin.math.min
  */
 class AudioDecoder(private val context: Context) {
 
+    companion object {
+        val AUDIO_IMPORT_MIME_TYPES = arrayOf(
+            "audio/mpeg",
+            "audio/mp3",
+            "audio/wav",
+            "audio/x-wav",
+            "audio/wave",
+            "audio/vnd.wave",
+            "audio/*",
+            "video/mp4"
+        )
+    }
+
     fun decodeFile(file: File, maxDecodeSeconds: Int = 60): Result<PcmBuffer> = runCatching {
         require(file.exists() && file.length() > 0L) { "Selected audio file is empty or missing." }
         if (WavCodec.isWavHeader(file)) {
@@ -34,8 +47,42 @@ class AudioDecoder(private val context: Context) {
     }
 
     fun decodeUri(uri: Uri, maxDecodeSeconds: Int = 60): Result<PcmBuffer> = runCatching {
-        decodeWithExtractor(maxDecodeSeconds) { extractor ->
-            extractor.setDataSource(context, uri, null)
+        // Fast-path: detect RIFF/WAVE directly so 8/16/24/32-bit & float WAV files decode cleanly on all devices
+        val header = ByteArray(12)
+        val headerRead = runCatching {
+            context.contentResolver.openInputStream(uri)?.use { it.read(header) } ?: 0
+        }.getOrDefault(0)
+        if (headerRead >= 12 && WavCodec.isWavHeaderBytes(header)) {
+            val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                ?: error("Could not read selected WAV file.")
+            val wav = WavCodec.readBytes(bytes)
+            val maxSamples = wav.sampleRate * maxDecodeSeconds
+            return@runCatching if (wav.samples.size > maxSamples) {
+                PcmBuffer(wav.samples.copyOf(maxSamples), wav.sampleRate)
+            } else {
+                wav
+            }
+        }
+
+        // Standard MediaExtractor path (MP3, AAC, M4A, OGG, FLAC, MP4)
+        val direct = runCatching {
+            decodeWithExtractor(maxDecodeSeconds) { extractor ->
+                extractor.setDataSource(context, uri, null)
+            }
+        }
+        if (direct.isSuccess) return@runCatching direct.getOrThrow()
+
+        // Fallback: copy SAF URI (e.g., Downloads/third-party file managers) to a temp cache file
+        val tempFile = File.createTempFile("imp_aud_", ".audio", context.cacheDir)
+        try {
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                tempFile.outputStream().use { output ->
+                    input.copyTo(output, bufferSize = 16 * 1024)
+                }
+            } ?: error("Cannot open selected audio file.")
+            decodeFile(tempFile, maxDecodeSeconds).getOrThrow()
+        } finally {
+            tempFile.delete()
         }
     }
 

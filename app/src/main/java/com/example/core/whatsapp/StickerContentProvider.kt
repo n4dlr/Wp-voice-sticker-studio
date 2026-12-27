@@ -63,8 +63,11 @@ class StickerContentProvider : ContentProvider() {
             throw SecurityException("Rejected unsafe sticker asset path.")
         }
         val packsRoot = File(context?.filesDir ?: return null, "packs")
+        val rootPrefix = packsRoot.canonicalPath + File.separator
         val assetFile = File(File(packsRoot, identifier), fileName)
-        if (!assetFile.exists() || !assetFile.canonicalPath.startsWith(packsRoot.canonicalPath)) {
+        if (!assetFile.exists() || !assetFile.isFile || assetFile.length() <= 0L ||
+            !assetFile.canonicalPath.startsWith(rootPrefix)
+        ) {
             throw FileNotFoundException("Asset not found: $identifier/$fileName")
         }
         val pfd = ParcelFileDescriptor.open(assetFile, ParcelFileDescriptor.MODE_READ_ONLY)
@@ -142,7 +145,7 @@ class StickerContentProvider : ContentProvider() {
                 json.optString("privacy_policy_website", ""),
                 json.optString("license_agreement_website", ""),
                 json.optString("image_data_version", "1"),
-                0, // avoid_cache deprecated; always 0
+                0, // avoid_cache deprecated by WhatsApp >= 2.25.9.78; always 0
                 if (json.optBoolean("animated_sticker_pack", false)) 1 else 0
             )
         )
@@ -150,34 +153,52 @@ class StickerContentProvider : ContentProvider() {
 
     private fun getStickersForPack(uri: Uri): Cursor {
         val id = uri.lastPathSegment
-        val cursor = MatrixCursor(
+        val json = id?.let { readPackJson(it) }
+        val stickers = json?.optJSONArray("stickers") ?: JSONArray()
+
+        // Only expose `sticker_sound_file_name` when at least one sticker actually attaches sound.
+        // Visual-only packs stay 100% compatible with the classic WhatsApp stickers schema.
+        var hasAnySound = false
+        for (i in 0 until stickers.length()) {
+            val s = stickers.optJSONObject(i) ?: continue
+            if (s.optString("sound_file", "").isNotBlank()) {
+                hasAnySound = true
+                break
+            }
+        }
+
+        val columns = if (hasAnySound) {
             arrayOf(
                 WhatsAppSpec.COL_STICKER_FILE_NAME,
                 WhatsAppSpec.COL_STICKER_EMOJI,
                 WhatsAppSpec.COL_STICKER_ACCESSIBILITY_TEXT,
                 WhatsAppSpec.COL_STICKER_SOUND_FILE_NAME
             )
-        )
-        if (id != null) {
-            val json = readPackJson(id)
-            val stickers = json?.optJSONArray("stickers") ?: JSONArray()
-            for (i in 0 until stickers.length()) {
-                val item = stickers.optJSONObject(i) ?: continue
-                val emojis = item.optJSONArray("emojis")
-                val emojiList = buildList {
-                    if (emojis != null) {
-                        for (j in 0 until emojis.length()) add(emojis.optString(j))
-                    }
-                }.joinToString(",")
+        } else {
+            arrayOf(
+                WhatsAppSpec.COL_STICKER_FILE_NAME,
+                WhatsAppSpec.COL_STICKER_EMOJI,
+                WhatsAppSpec.COL_STICKER_ACCESSIBILITY_TEXT
+            )
+        }
+
+        val cursor = MatrixCursor(columns)
+        for (i in 0 until stickers.length()) {
+            val item = stickers.optJSONObject(i) ?: continue
+            val emojis = item.optJSONArray("emojis")
+            val rawEmojis = buildList {
+                if (emojis != null) {
+                    for (j in 0 until emojis.length()) add(emojis.optString(j))
+                }
+            }
+            val emojiCsv = sanitizeEmojis(rawEmojis).joinToString(",")
+            val imageFile = item.optString("image_file")
+            val accessibilityText = item.optString("accessibility_text", "Voice sticker").ifBlank { "Voice sticker" }
+            if (hasAnySound) {
                 val soundFile = item.optString("sound_file", "").ifBlank { null }
-                cursor.addRow(
-                    arrayOf(
-                        item.optString("image_file"),
-                        emojiList,
-                        item.optString("accessibility_text", "Voice sticker"),
-                        soundFile
-                    )
-                )
+                cursor.addRow(arrayOf(imageFile, emojiCsv, accessibilityText, soundFile))
+            } else {
+                cursor.addRow(arrayOf(imageFile, emojiCsv, accessibilityText))
             }
         }
         context?.contentResolver?.let { cursor.setNotificationUri(it, uri) }
@@ -214,5 +235,15 @@ class StickerContentProvider : ContentProvider() {
         private const val METADATA_CODE_FOR_SINGLE_PACK = 2
         private const val STICKERS_CODE = 3
         private const val STICKERS_ASSET_CODE = 4
+
+        fun sanitizeEmojis(raw: List<String>): List<String> {
+            val cleaned = raw
+                .flatMap { it.split(",", " ", "\n") }
+                .map { it.trim() }
+                .filter { it.isNotEmpty() && !it.all { ch -> ch.isLetterOrDigit() || ch == '_' } }
+                .distinct()
+                .take(WhatsAppSpec.MAX_EMOJIS_PER_STICKER)
+            return cleaned.ifEmpty { listOf("🎙️") }
+        }
     }
 }

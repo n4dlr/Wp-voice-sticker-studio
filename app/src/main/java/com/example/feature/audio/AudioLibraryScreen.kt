@@ -51,6 +51,8 @@ import com.example.core.audio.AudioDecoder
 import com.example.core.audio.AudioPreviewPlayer
 import com.example.core.audio.AudioProcessor
 import com.example.core.audio.PcmBuffer
+import com.example.core.audio.VoiceEffectParams
+import com.example.core.audio.VoiceEffectProcessor
 import com.example.core.audio.WavCodec
 import com.example.core.common.TimeFormat
 import com.example.core.storage.MediaStorageManager
@@ -92,25 +94,35 @@ class AudioLibraryViewModel(
     private val _playingClipId = MutableStateFlow<String?>(null)
     val playingClipId: StateFlow<String?> = _playingClipId.asStateFlow()
 
-    fun saveRecordedBuffer(buffer: PcmBuffer, label: String = "Voice Recording") {
+    fun saveRecordedBuffer(
+        buffer: PcmBuffer,
+        effectParams: VoiceEffectParams = VoiceEffectParams(),
+        label: String = "Voice Recording"
+    ) {
         viewModelScope.launch {
             _busy.value = true
             runCatching {
                 withContext(Dispatchers.IO) {
+                    val processed = if (effectParams.isActive) {
+                        VoiceEffectProcessor.apply(buffer, effectParams)
+                    } else {
+                        buffer
+                    }
                     val outFile = storage.createAudioFile("rec", "wav")
-                    WavCodec.write(buffer, outFile)
-                    val peaks = AudioProcessor.extractWaveformPeaks(buffer, 64)
+                    WavCodec.write(processed, outFile)
+                    val peaks = AudioProcessor.extractWaveformPeaks(processed, 64)
                     val now = System.currentTimeMillis()
+                    val effectSuffix = if (effectParams.isActive) " (${effectParams.preset.shortLabel})" else ""
                     val clip = AudioClip(
                         id = "aud_${UUID.randomUUID().toString().replace("-", "").take(10)}",
-                        name = "$label ${TimeFormat.formatPrecise(buffer.durationMs)}",
+                        name = "$label$effectSuffix ${TimeFormat.formatPrecise(processed.durationMs)}",
                         filePath = outFile.absolutePath,
-                        durationMs = buffer.durationMs,
-                        sampleRate = buffer.sampleRate,
+                        durationMs = processed.durationMs,
+                        sampleRate = processed.sampleRate,
                         sizeBytes = outFile.length(),
                         sourceType = "RECORDED",
                         trimStartMs = 0L,
-                        trimEndMs = buffer.durationMs.coerceAtMost(TimeFormat.MAX_AUDIO_DURATION_MS),
+                        trimEndMs = processed.durationMs.coerceAtMost(TimeFormat.MAX_AUDIO_DURATION_MS),
                         volume = 1f,
                         fadeInMs = 0L,
                         fadeOutMs = 0L,
@@ -269,7 +281,7 @@ fun AudioLibraryScreen(
                                 .testTag("audio_lib_record_button")
                         )
                         OutlinedButton(
-                            onClick = { importLauncher.launch(arrayOf("audio/*", "video/mp4")) },
+                            onClick = { importLauncher.launch(AudioDecoder.AUDIO_IMPORT_MIME_TYPES) },
                             modifier = Modifier
                                 .weight(1f)
                                 .height(52.dp)
@@ -278,7 +290,7 @@ fun AudioLibraryScreen(
                         ) {
                             Icon(Icons.Rounded.AudioFile, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(modifier = Modifier.size(6.dp))
-                            Text("Import")
+                            Text("Import MP3/WAV")
                         }
                     }
                 }
@@ -416,9 +428,9 @@ fun AudioLibraryScreen(
     if (showRecorder) {
         AudioRecorderSheet(
             previewVolume = previewVolume,
-            onUseRecording = { buffer ->
+            onUseRecording = { buffer, effectParams ->
                 showRecorder = false
-                viewModel.saveRecordedBuffer(buffer)
+                viewModel.saveRecordedBuffer(buffer, effectParams)
             },
             onDismiss = { showRecorder = false }
         )

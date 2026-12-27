@@ -62,6 +62,9 @@ fun InteractiveWaveformCanvas(
     fadeInMs: Long = 0L,
     fadeOutMs: Long = 0L,
     liveInputLevel: Float = 0f,
+    peakHoldLevel: Float = 0f,
+    rmsLevel: Float = 0f,
+    isClipping: Boolean = false,
     isRecording: Boolean = false,
     showRuler: Boolean = true,
     onTrimChanged: ((startMs: Long, endMs: Long, activeHandle: TrimHandle) -> Unit)? = null,
@@ -133,7 +136,7 @@ fun InteractiveWaveformCanvas(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(114.dp)
+                .height(126.dp)
                 .clip(RoundedCornerShape(16.dp))
                 .background(surfaceBg)
                 .then(dragModifier)
@@ -143,13 +146,31 @@ fun InteractiveWaveformCanvas(
                 val h = size.height
                 val rulerHeight = if (showRuler) 18.dp.toPx() else 0f
                 val waveTop = 0f
-                val waveHeight = (h - rulerHeight).coerceAtLeast(24f)
+                val waveHeight = (h - rulerHeight).coerceAtLeast(28f)
                 val centerY = waveTop + waveHeight / 2f
 
-                val bars = if (peaks.isEmpty()) List(56) { 0.06f } else peaks
+                // Subtle horizontal dB guide lines
+                val guideLevels = floatArrayOf(0.25f, 0.50f, 0.78f)
+                for (lvl in guideLevels) {
+                    val dy = lvl * (waveHeight * 0.42f)
+                    drawLine(
+                        color = Color.White.copy(alpha = 0.05f),
+                        start = Offset(0f, centerY - dy),
+                        end = Offset(w, centerY - dy),
+                        strokeWidth = 0.75.dp.toPx()
+                    )
+                    drawLine(
+                        color = Color.White.copy(alpha = 0.05f),
+                        start = Offset(0f, centerY + dy),
+                        end = Offset(w, centerY + dy),
+                        strokeWidth = 0.75.dp.toPx()
+                    )
+                }
+
+                val bars = if (peaks.isEmpty()) List(64) { 0.05f } else peaks
                 val barCount = bars.size
                 val slotW = w / barCount.toFloat()
-                val barW = (slotW * 0.60f).coerceAtLeast(2f)
+                val barW = (slotW * 0.62f).coerceAtLeast(2f)
 
                 val startFrac = (trimStartMs.toFloat() / safeTotal).coerceIn(0f, 1f)
                 val endFrac = (trimEndMs.toFloat() / safeTotal).coerceIn(startFrac, 1f)
@@ -159,7 +180,7 @@ fun InteractiveWaveformCanvas(
                 // Active trim region backdrop
                 if (!isRecording) {
                     drawRect(
-                        color = (if (overLimit) hotPeakColor else activeColor).copy(alpha = 0.10f),
+                        color = (if (overLimit) hotPeakColor else activeColor).copy(alpha = 0.11f),
                         topLeft = Offset(startX, waveTop),
                         size = Size((endX - startX).coerceAtLeast(0f), waveHeight)
                     )
@@ -167,17 +188,17 @@ fun InteractiveWaveformCanvas(
 
                 // Baseline
                 drawLine(
-                    color = Color.White.copy(alpha = 0.10f),
+                    color = Color.White.copy(alpha = 0.12f),
                     start = Offset(0f, centerY),
                     end = Offset(w, centerY),
                     strokeWidth = 1.dp.toPx()
                 )
 
-                // Draw mirrored waveform bars with clipping awareness
+                // Draw mirrored waveform bars with inner RMS core & clipping awareness
                 for (i in bars.indices) {
                     val x = i * slotW + (slotW - barW) / 2f
-                    val amp = bars[i].coerceIn(0.05f, 1f)
-                    val barH = amp * (waveHeight * 0.78f)
+                    val amp = bars[i].coerceIn(0.04f, 1f)
+                    val barH = amp * (waveHeight * 0.82f)
                     val inSelection = isRecording || (x + barW / 2f in startX..endX)
                     val barColor = when {
                         !inSelection -> inactiveColor
@@ -185,11 +206,51 @@ fun InteractiveWaveformCanvas(
                         overLimit -> hotPeakColor.copy(alpha = 0.85f)
                         else -> activeColor
                     }
+                    // Outer peak bar
                     drawRoundRect(
-                        color = barColor,
+                        color = barColor.copy(alpha = if (inSelection) 0.72f else 0.35f),
                         topLeft = Offset(x, centerY - barH / 2f),
                         size = Size(barW, barH),
                         cornerRadius = CornerRadius(barW / 2f, barW / 2f)
+                    )
+                    // Bright inner energy core for crisp peak readability
+                    if (inSelection && amp > 0.14f) {
+                        val coreH = barH * 0.56f
+                        drawRoundRect(
+                            color = barColor,
+                            topLeft = Offset(x, centerY - coreH / 2f),
+                            size = Size(barW, coreH),
+                            cornerRadius = CornerRadius(barW / 2f, barW / 2f)
+                        )
+                    }
+                }
+
+                // Peak-hold envelope marker & live recording cursor during live capture
+                if (isRecording) {
+                    if (peakHoldLevel > 0.06f) {
+                        val holdDy = peakHoldLevel.coerceIn(0f, 1f) * (waveHeight * 0.41f)
+                        drawLine(
+                            color = (if (isClipping || peakHoldLevel >= 0.92f) hotPeakColor else envelopeColor).copy(alpha = 0.75f),
+                            start = Offset(0f, centerY - holdDy),
+                            end = Offset(w, centerY - holdDy),
+                            strokeWidth = 1.dp.toPx(),
+                            pathEffect = PathEffect.dashPathEffect(floatArrayOf(6f, 6f), 0f)
+                        )
+                        drawLine(
+                            color = (if (isClipping || peakHoldLevel >= 0.92f) hotPeakColor else envelopeColor).copy(alpha = 0.75f),
+                            start = Offset(0f, centerY + holdDy),
+                            end = Offset(w, centerY + holdDy),
+                            strokeWidth = 1.dp.toPx(),
+                            pathEffect = PathEffect.dashPathEffect(floatArrayOf(6f, 6f), 0f)
+                        )
+                    }
+                    // Trailing live input edge bar
+                    val headX = (w - 3.dp.toPx()).coerceAtLeast(0f)
+                    drawLine(
+                        color = if (isClipping) hotPeakColor else activeColor,
+                        start = Offset(headX, waveTop + 4.dp.toPx()),
+                        end = Offset(headX, waveHeight - 4.dp.toPx()),
+                        strokeWidth = 2.5.dp.toPx()
                     )
                 }
 
@@ -239,7 +300,7 @@ fun InteractiveWaveformCanvas(
                     )
                     drawCircle(
                         color = handleColor,
-                        radius = if (startActive) knobR * 1.25f else knobR,
+                        radius = if (startActive) knobR * 1.3f else knobR,
                         center = Offset(startX.coerceIn(knobR, w - knobR), waveTop + 14.dp.toPx())
                     )
 
@@ -251,20 +312,28 @@ fun InteractiveWaveformCanvas(
                     )
                     drawCircle(
                         color = handleColor,
-                        radius = if (endActive) knobR * 1.25f else knobR,
+                        radius = if (endActive) knobR * 1.3f else knobR,
                         center = Offset(endX.coerceIn(knobR, w - knobR), waveHeight - 14.dp.toPx())
                     )
                 }
 
-                // Active playhead cursor
+                // Active playhead cursor with top diamond marker
                 if (playheadMs > 0L && !isRecording) {
                     val playX = (startX + (playheadMs.toFloat() / safeTotal) * w).coerceIn(startX, endX)
                     drawLine(
                         color = playheadColor,
-                        start = Offset(playX, waveTop),
+                        start = Offset(playX, waveTop + 6.dp.toPx()),
                         end = Offset(playX, waveHeight),
                         strokeWidth = 2.dp.toPx()
                     )
+                    val markerSize = 5.dp.toPx()
+                    val marker = Path().apply {
+                        moveTo(playX, waveTop + markerSize + 2.dp.toPx())
+                        lineTo(playX - markerSize, waveTop + 1.dp.toPx())
+                        lineTo(playX + markerSize, waveTop + 1.dp.toPx())
+                        close()
+                    }
+                    drawPath(marker, color = playheadColor)
                 }
 
                 // Bottom tick ruler
@@ -289,21 +358,81 @@ fun InteractiveWaveformCanvas(
                 }
             }
 
-            // Live dBFS peak indicator chip during recording
+            // Live dBFS / CLIP indicator badge during recording
             if (isRecording) {
-                Box(
+                Row(
                     modifier = Modifier
                         .align(Alignment.TopEnd)
-                        .padding(8.dp)
+                        .padding(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (isClipping || liveInputLevel >= 0.92f) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(hotPeakColor)
+                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                        ) {
+                            Text("CLIP", style = MonoBadgeStyle, color = Color.White)
+                        }
+                    }
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Color.Black.copy(alpha = 0.6f))
+                            .padding(horizontal = 8.dp, vertical = 3.dp)
+                    ) {
+                        Text(
+                            text = AudioProcessor.formatDbfs(liveInputLevel),
+                            style = MonoBadgeStyle,
+                            color = if (isClipping || liveInputLevel >= 0.90f) hotPeakColor else activeColor
+                        )
+                    }
+                }
+            } else if (draggingTarget != null) {
+                val activeMs = if (draggingTarget == TrimHandle.START) trimStartMs else trimEndMs
+                val activeLabel = if (draggingTarget == TrimHandle.START) "IN" else "OUT"
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(top = 6.dp)
                         .clip(RoundedCornerShape(8.dp))
-                        .background(Color.Black.copy(alpha = 0.55f))
-                        .padding(horizontal = 8.dp, vertical = 3.dp)
+                        .background(Color.Black.copy(alpha = 0.72f))
+                        .padding(horizontal = 10.dp, vertical = 3.dp)
                 ) {
                     Text(
-                        text = AudioProcessor.formatDbfs(liveInputLevel),
+                        text = "$activeLabel ${TimeFormat.formatPrecise(activeMs)}",
                         style = MonoBadgeStyle,
-                        color = if (liveInputLevel >= 0.90f) hotPeakColor else activeColor
+                        color = handleColor
                     )
+                }
+            }
+        }
+
+        // Smooth live RMS / Peak level bar underneath recording meter
+        if (isRecording) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(4.dp)
+                    .clip(RoundedCornerShape(4.dp))
+                    .background(surfaceBg)
+            ) {
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    val rmsW = rmsLevel.coerceIn(0f, 1f) * size.width
+                    val peakX = peakHoldLevel.coerceIn(0f, 1f) * size.width
+                    drawRect(
+                        color = if (isClipping) hotPeakColor else activeColor,
+                        size = Size(rmsW, size.height)
+                    )
+                    if (peakHoldLevel > 0.05f) {
+                        drawRect(
+                            color = envelopeColor,
+                            topLeft = Offset((peakX - 2.dp.toPx()).coerceAtLeast(0f), 0f),
+                            size = Size(3.dp.toPx(), size.height)
+                        )
+                    }
                 }
             }
         }

@@ -34,6 +34,17 @@ class StickerRepository(
 
     suspend fun save(sticker: Sticker) {
         stickerDao.upsert(StickerEntity.fromDomain(sticker))
+        val now = System.currentTimeMillis()
+        packDao.getPackIdsForSticker(sticker.id).forEach { packId ->
+            packDao.getById(packId)?.let { existing ->
+                packDao.update(
+                    existing.copy(
+                        imageDataVersion = existing.imageDataVersion + 1,
+                        updatedAt = now
+                    )
+                )
+            }
+        }
     }
 
     suspend fun duplicate(stickerId: String): Sticker? {
@@ -73,6 +84,13 @@ class StickerRepository(
     suspend fun updateExportStatus(stickerId: String, status: ExportStatus) {
         stickerDao.updateStatus(stickerId, status.name, System.currentTimeMillis())
     }
+
+    suspend fun setFavorite(stickerId: String, favorite: Boolean) {
+        stickerDao.setFavorite(stickerId, favorite, System.currentTimeMillis())
+    }
+
+    suspend fun getTopWidgetStickers(limit: Int = 4): List<Sticker> =
+        stickerDao.getTopWidgetStickers(limit).map { it.toDomain() }
 
     suspend fun getPackIdsForSticker(stickerId: String): List<String> =
         packDao.getPackIdsForSticker(stickerId)
@@ -211,6 +229,38 @@ class PackRepository(
 
     suspend fun markExportStatus(packId: String, status: ExportStatus) {
         packDao.updateExportStatus(packId, status.name, System.currentTimeMillis())
+    }
+
+    suspend fun bumpImageDataVersion(packId: String): Int {
+        val existing = packDao.getById(packId) ?: return 1
+        val next = existing.imageDataVersion + 1
+        packDao.update(
+            existing.copy(
+                imageDataVersion = next,
+                updatedAt = System.currentTimeMillis()
+            )
+        )
+        return next
+    }
+
+    suspend fun padPackToMinimumStickers(
+        packId: String,
+        stickerRepository: StickerRepository,
+        minCount: Int = 3
+    ): Int {
+        val existing = packDao.getById(packId) ?: return 0
+        val current = packDao.getStickersInPack(packId)
+        if (current.isEmpty() || current.size >= minCount) return current.size
+        var added = 0
+        var sourceIndex = 0
+        while (current.size + added < minCount) {
+            val source = current[sourceIndex % current.size]
+            val copy = stickerRepository.duplicate(source.id) ?: break
+            addStickerToPack(existing.id, copy.id)
+            added++
+            sourceIndex++
+        }
+        return current.size + added
     }
 }
 

@@ -8,6 +8,7 @@ import com.example.domain.model.AudioClip
 import com.example.domain.model.ExportStatus
 import com.example.domain.model.Sticker
 import com.example.domain.model.StickerPack
+import com.example.domain.model.StickerTags
 
 @Entity(tableName = "stickers")
 data class StickerEntity(
@@ -41,7 +42,18 @@ data class StickerEntity(
     val isAnimated: Boolean,
     val exportStatus: String,
     val createdAt: Long,
-    val updatedAt: Long
+    val updatedAt: Long,
+    val stickerShapeId: String = "none",
+    val borderFrameStyleId: String = "solid",
+    val badgePresetId: String = "none",
+    val badgeCustomText: String = "",
+    val badgePositionId: String = "top_right",
+    val captionText: String = "",
+    val captionAnimationId: String = "none",
+    val captionPositionId: String = "bottom",
+    val captionColorArgb: Int = -1,
+    val isFavorite: Boolean = false,
+    val tagsCsv: String = ""
 ) {
     fun toDomain(): Sticker = Sticker(
         id = id,
@@ -74,7 +86,18 @@ data class StickerEntity(
         isAnimated = isAnimated,
         exportStatus = runCatching { ExportStatus.valueOf(exportStatus) }.getOrDefault(ExportStatus.DRAFT),
         createdAt = createdAt,
-        updatedAt = updatedAt
+        updatedAt = updatedAt,
+        stickerShapeId = stickerShapeId,
+        borderFrameStyleId = borderFrameStyleId,
+        badgePresetId = badgePresetId,
+        badgeCustomText = badgeCustomText,
+        badgePositionId = badgePositionId,
+        captionText = captionText,
+        captionAnimationId = captionAnimationId,
+        captionPositionId = captionPositionId,
+        captionColorArgb = captionColorArgb,
+        isFavorite = isFavorite,
+        tags = StickerTags.parseCsv(tagsCsv)
     )
 
     companion object {
@@ -109,7 +132,18 @@ data class StickerEntity(
             isAnimated = s.isAnimated,
             exportStatus = s.exportStatus.name,
             createdAt = s.createdAt,
-            updatedAt = s.updatedAt
+            updatedAt = s.updatedAt,
+            stickerShapeId = s.stickerShapeId,
+            borderFrameStyleId = s.borderFrameStyleId,
+            badgePresetId = s.badgePresetId,
+            badgeCustomText = s.badgeCustomText,
+            badgePositionId = s.badgePositionId,
+            captionText = s.captionText,
+            captionAnimationId = s.captionAnimationId,
+            captionPositionId = s.captionPositionId,
+            captionColorArgb = s.captionColorArgb,
+            isFavorite = s.isFavorite,
+            tagsCsv = StickerTags.toCsv(s.tags)
         )
     }
 }

@@ -1,8 +1,11 @@
 package com.example.feature.editor
 
+import android.Manifest
+import android.content.pm.PackageManager
 import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.core.content.ContextCompat
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -24,19 +27,28 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Redo
 import androidx.compose.material.icons.automirrored.rounded.Undo
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.Save
+import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material.icons.rounded.StarBorder
 import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material3.FilterChip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.PrimaryTabRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
@@ -58,6 +70,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.core.audio.AudioDecoder
 import com.example.core.common.TimeFormat
 import com.example.core.storage.MediaStorageManager
 import com.example.feature.audio.AudioRecorderSheet
@@ -65,8 +78,13 @@ import com.example.ui.components.MetricBadge
 import com.example.ui.components.StickerCanvasPreview
 import com.example.ui.components.StudioPrimaryButton
 import com.example.ui.components.StudioTopBar
+import com.example.ui.theme.ThemeMode
+import com.example.ui.theme.ThemePalette
+import com.example.ui.theme.WorkspaceWaveBackdrop
+import com.example.ui.theme.WorkspaceWavePattern
 import java.io.File
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun EditorScreen(
     viewModel: EditorViewModel,
@@ -74,6 +92,12 @@ fun EditorScreen(
     stickerId: String?,
     audioClipId: String?,
     previewVolume: Float = 1f,
+    themeMode: ThemeMode = ThemeMode.DARK,
+    themePalette: ThemePalette = ThemePalette.MINT_STUDIO,
+    workspaceWavePattern: WorkspaceWavePattern = WorkspaceWavePattern.SINE_WAVES,
+    onThemeModeChange: (ThemeMode) -> Unit = {},
+    onThemePaletteChange: (ThemePalette) -> Unit = {},
+    onWavePatternChange: (WorkspaceWavePattern) -> Unit = {},
     onSavedAndDone: (String) -> Unit,
     onBack: () -> Unit
 ) {
@@ -90,6 +114,7 @@ fun EditorScreen(
     val context = LocalContext.current
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val playState by viewModel.previewPlayer.state.collectAsStateWithLifecycle()
+    val transcriptionState by viewModel.transcriptionState.collectAsStateWithLifecycle()
     val packs by viewModel.availablePacks.collectAsStateWithLifecycle()
     val savedClips by viewModel.savedAudioClips.collectAsStateWithLifecycle()
 
@@ -97,6 +122,7 @@ fun EditorScreen(
     var showAspectSheet by remember { mutableStateOf(false) }
     var showRecorderSheet by remember { mutableStateOf(false) }
     var showSavePackDialog by remember { mutableStateOf(false) }
+    var showThemeDialog by remember { mutableStateOf(false) }
     var pendingCameraFile by remember { mutableStateOf<File?>(null) }
 
     // Zero-permission Android Photo Picker
@@ -131,6 +157,23 @@ fun EditorScreen(
         if (uri != null) viewModel.importAudioUri(uri)
     }
 
+    // Runtime RECORD_AUDIO permission launcher for SpeechRecognizer dictation fallback
+    val sttPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) viewModel.startMicDictation()
+    }
+
+    fun launchMicDictation() {
+        val hasPerm = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        if (hasPerm) {
+            viewModel.startMicDictation()
+        } else {
+            sttPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+
     Column(modifier = Modifier.fillMaxSize()) {
         StudioTopBar(
             title = if (stickerId == null) "Voice Sticker Editor" else "Edit Sticker",
@@ -138,6 +181,22 @@ fun EditorScreen(
                 if (state.rawAudioBuffer != null) " • ${TimeFormat.formatPrecise(state.selectedAudioDurationMs)}" else " • No audio",
             onBack = onBack,
             actions = {
+                IconButton(
+                    onClick = { viewModel.toggleFavorite() },
+                    modifier = Modifier.testTag("editor_favorite_button")
+                ) {
+                    Icon(
+                        if (state.isFavorite) Icons.Rounded.Star else Icons.Rounded.StarBorder,
+                        contentDescription = if (state.isFavorite) "Remove from widget favorites" else "Add to widget favorites",
+                        tint = if (state.isFavorite) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                IconButton(
+                    onClick = { showThemeDialog = true },
+                    modifier = Modifier.testTag("editor_theme_button")
+                ) {
+                    Icon(Icons.Rounded.Palette, contentDescription = "Workspace theme and wave pattern")
+                }
                 IconButton(onClick = { viewModel.undo() }, enabled = state.canUndo) {
                     Icon(Icons.AutoMirrored.Rounded.Undo, contentDescription = "Undo")
                 }
@@ -150,13 +209,17 @@ fun EditorScreen(
             }
         )
 
-        Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.TopCenter) {
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .widthIn(max = 800.dp)
-                    .verticalScroll(rememberScrollState())
-            ) {
+        WorkspaceWaveBackdrop(
+            pattern = workspaceWavePattern,
+            modifier = Modifier.weight(1f).fillMaxWidth()
+        ) {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .widthIn(max = 800.dp)
+                        .verticalScroll(rememberScrollState())
+                ) {
                 // Synchronized Preview Canvas Header
                 Column(
                     modifier = Modifier
@@ -169,6 +232,13 @@ fun EditorScreen(
                         bitmap = state.previewBitmap,
                         canvasDimensions = state.transform.internalCanvas(),
                         showWhatsAppSquareGuide = state.showWhatsAppGuide,
+                        captionText = state.transform.captionText,
+                        captionAnimation = state.transform.captionAnimation,
+                        captionPosition = state.transform.captionPosition,
+                        captionColorArgb = state.transform.captionColorArgb,
+                        isAudioPlaying = playState.isPlaying,
+                        playheadMs = playState.positionMs,
+                        audioDurationMs = state.selectedAudioDurationMs.coerceAtLeast(1_500L),
                         onGestureTransform = { scaleDelta, dx, dy ->
                             viewModel.applyGestureTransform(scaleDelta, dx, dy)
                         },
@@ -331,7 +401,30 @@ fun EditorScreen(
                         },
                         onBorderColorSelect = { argb ->
                             viewModel.updateTransform { it.copy(borderColorArgb = argb) }
-                        }
+                        },
+                        onShapeSelect = { shape ->
+                            viewModel.updateTransform { it.copy(stickerShape = shape) }
+                        },
+                        onFrameStyleSelect = { style ->
+                            viewModel.updateTransform {
+                                it.copy(
+                                    borderFrameStyle = style,
+                                    borderWidthPx = if (it.borderWidthPx == 0) 8 else it.borderWidthPx
+                                )
+                            }
+                        },
+                        onBadgePresetSelect = { badge ->
+                            viewModel.updateTransform { it.copy(badgePreset = badge) }
+                        },
+                        onBadgeTextChange = { text ->
+                            viewModel.updateTransform(recordUndo = false) { it.copy(badgeCustomText = text) }
+                        },
+                        onBadgePositionSelect = { pos ->
+                            viewModel.updateTransform { it.copy(badgePosition = pos) }
+                        },
+                        onToggleTag = viewModel::toggleTag,
+                        onAddCustomTag = viewModel::addCustomTag,
+                        onRemoveTag = viewModel::removeTag
                     )
                 } else {
                     EditorAudioTab(
@@ -339,7 +432,7 @@ fun EditorScreen(
                         playState = playState,
                         savedClips = savedClips,
                         onOpenRecorder = { showRecorderSheet = true },
-                        onImportAudio = { audioImportLauncher.launch(arrayOf("audio/*", "video/mp4")) },
+                        onImportAudio = { audioImportLauncher.launch(AudioDecoder.AUDIO_IMPORT_MIME_TYPES) },
                         onSelectSavedClip = viewModel::attachExistingAudioClip,
                         onRemoveAudio = viewModel::removeAudio,
                         onTogglePreview = viewModel::playSynchronizedPreview,
@@ -348,11 +441,35 @@ fun EditorScreen(
                         onTrimChanged = viewModel::setTrimWindow,
                         onQuickTrimDuration = viewModel::applyQuickTrimDuration,
                         onNudgeTrim = viewModel::nudgeTrim,
-                        onUpdateAudioParams = { block -> viewModel.updateAudioParams(false, block) }
+                        onUpdateAudioParams = { block -> viewModel.updateAudioParams(false, block) },
+                        transcriptionState = transcriptionState,
+                        onTranscribeClick = {
+                            viewModel.transcribeAttachedAudio(onNeedMicFallback = { launchMicDictation() })
+                        },
+                        onDictateClick = { launchMicDictation() },
+                        onStopTranscription = viewModel::stopTranscription,
+                        onCaptionTextChange = { text ->
+                            viewModel.updateTransform(recordUndo = false) { it.copy(captionText = text) }
+                        },
+                        onCaptionAnimationSelect = { anim ->
+                            viewModel.updateTransform { it.copy(captionAnimation = anim) }
+                        },
+                        onCaptionPositionSelect = { pos ->
+                            viewModel.updateTransform { it.copy(captionPosition = pos) }
+                        },
+                        onCaptionColorSelect = { argb ->
+                            viewModel.updateTransform { it.copy(captionColorArgb = argb) }
+                        },
+                        onAutoBalance = viewModel::applyAutoBalance,
+                        onPreviewSfx = viewModel::previewSoundEffect,
+                        onAddSfx = viewModel::addSoundEffectMix,
+                        onUpdateSfxGain = viewModel::updateSoundEffectGain,
+                        onRemoveSfx = viewModel::removeSoundEffectMix
                     )
                 }
 
                 Spacer(modifier = Modifier.height(16.dp))
+                }
             }
         }
 
@@ -386,11 +503,7 @@ fun EditorScreen(
                     icon = Icons.Rounded.Check,
                     enabled = !state.isBusy && state.sourceBitmap != null && !state.isAudioExceedingLimit,
                     onClick = {
-                        if (packs.isNotEmpty()) {
-                            showSavePackDialog = true
-                        } else {
-                            viewModel.saveSticker(asDraft = false, onSaved = onSavedAndDone)
-                        }
+                        showSavePackDialog = true
                     },
                     modifier = Modifier
                         .weight(1.4f)
@@ -421,22 +534,23 @@ fun EditorScreen(
     if (showRecorderSheet) {
         AudioRecorderSheet(
             previewVolume = previewVolume,
-            onUseRecording = { buffer ->
+            onUseRecording = { buffer, effectParams ->
                 showRecorderSheet = false
-                viewModel.attachRecordedAudio(buffer)
+                viewModel.attachRecordedAudio(buffer, effectParams)
             },
             onDismiss = { showRecorderSheet = false }
         )
     }
 
     if (showSavePackDialog) {
+        var newPackName by remember { mutableStateOf("") }
         AlertDialog(
             onDismissRequest = { showSavePackDialog = false },
-            title = { Text("Save to Sticker Pack?") },
+            title = { Text("Organize into Sticker Pack") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        "Optionally add this voice sticker straight into a pack for WhatsApp export.",
+                        "Add this voice sticker to an existing pack or create a new custom pack for WhatsApp export.",
                         style = MaterialTheme.typography.bodySmall
                     )
                     packs.forEach { pack ->
@@ -458,6 +572,26 @@ fun EditorScreen(
                             }
                         }
                     }
+                    OutlinedTextField(
+                        value = newPackName,
+                        onValueChange = { newPackName = it.take(36) },
+                        label = { Text("Or create new pack") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedButton(
+                        onClick = {
+                            showSavePackDialog = false
+                            viewModel.createPackAndSaveSticker(
+                                packName = newPackName.ifBlank { "${state.name} Pack" },
+                                onSaved = onSavedAndDone
+                            )
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth().height(48.dp)
+                    ) {
+                        Text("Create Pack & Save")
+                    }
                 }
             },
             confirmButton = {
@@ -472,6 +606,58 @@ fun EditorScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showSavePackDialog = false }) { Text("Cancel") }
+            }
+        )
+    }
+
+    if (showThemeDialog) {
+        AlertDialog(
+            onDismissRequest = { showThemeDialog = false },
+            title = { Text("Workspace Theme & Waves") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("Mode", style = MaterialTheme.typography.titleSmall)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        ThemeMode.entries.forEach { mode ->
+                            FilterChip(
+                                selected = themeMode == mode,
+                                onClick = { onThemeModeChange(mode) },
+                                label = { Text(mode.name.lowercase().replaceFirstChar { it.uppercase() }) }
+                            )
+                        }
+                    }
+                    Text("Color Palette", style = MaterialTheme.typography.titleSmall)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        ThemePalette.entries.forEach { palette ->
+                            FilterChip(
+                                selected = themePalette == palette,
+                                onClick = { onThemePaletteChange(palette) },
+                                leadingIcon = {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(14.dp)
+                                            .clip(CircleShape)
+                                            .background(Color(palette.swatchArgb))
+                                    )
+                                },
+                                label = { Text(palette.label) }
+                            )
+                        }
+                    }
+                    Text("Sound Wave Backdrop", style = MaterialTheme.typography.titleSmall)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        WorkspaceWavePattern.entries.forEach { pattern ->
+                            FilterChip(
+                                selected = workspaceWavePattern == pattern,
+                                onClick = { onWavePatternChange(pattern) },
+                                label = { Text(pattern.label) }
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showThemeDialog = false }) { Text("Done") }
             }
         )
     }

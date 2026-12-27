@@ -79,23 +79,62 @@ object WavCodec {
             offset = contentStart + chunkSize + (chunkSize and 1)
         }
 
-        require(audioFormat == 1) { "Only uncompressed PCM WAV files are supported directly." }
-        require(bitsPerSample == 16) { "Only 16-bit PCM WAV files are supported directly." }
+        val isPcm = audioFormat == 1
+        val isFloat = audioFormat == 3
+        require(isPcm || isFloat) { "Unsupported WAV encoding (format $audioFormat)." }
+        require(
+            (isPcm && bitsPerSample in setOf(8, 16, 24, 32)) ||
+                (isFloat && bitsPerSample == 32)
+        ) { "Unsupported WAV bit depth ($bitsPerSample-bit)." }
         require(channels >= 1 && sampleRate > 0 && dataOffset >= 0) { "Corrupted WAV structure." }
 
-        val frameSize = channels * 2
+        val bytesPerSample = bitsPerSample / 8
+        val frameSize = channels * bytesPerSample
         val frameCount = dataSize / frameSize
+        require(frameCount > 0) { "WAV file contains no audio samples." }
+
         val mono = ShortArray(frameCount)
         var pos = dataOffset
-        for (i in 0 until frameCount) {
-            var sum = 0
-            for (c in 0 until channels) {
-                sum += buf.getShort(pos + c * 2).toInt()
+        if (isPcm && bitsPerSample == 16 && channels == 1) {
+            for (i in 0 until frameCount) {
+                mono[i] = buf.getShort(pos)
+                pos += 2
             }
-            mono[i] = (sum / channels).coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
-            pos += frameSize
+        } else {
+            for (i in 0 until frameCount) {
+                var sum = 0.0
+                for (c in 0 until channels) {
+                    val sampleOffset = pos + c * bytesPerSample
+                    val normalized = when {
+                        isFloat -> buf.getFloat(sampleOffset).toDouble().coerceIn(-1.0, 1.0)
+                        bitsPerSample == 8 -> ((bytes[sampleOffset].toInt() and 0xFF) - 128) / 128.0
+                        bitsPerSample == 16 -> buf.getShort(sampleOffset).toDouble() / 32768.0
+                        bitsPerSample == 24 -> {
+                            val b0 = bytes[sampleOffset].toInt() and 0xFF
+                            val b1 = bytes[sampleOffset + 1].toInt() and 0xFF
+                            val b2 = bytes[sampleOffset + 2].toInt() // sign-extended
+                            val raw = (b2 shl 16) or (b1 shl 8) or b0
+                            raw / 8388608.0
+                        }
+                        else -> buf.getInt(sampleOffset).toDouble() / 2147483648.0
+                    }
+                    sum += normalized
+                }
+                val avg = (sum / channels).coerceIn(-1.0, 1.0)
+                mono[i] = (avg * Short.MAX_VALUE).toInt()
+                    .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                    .toShort()
+                pos += frameSize
+            }
         }
         return PcmBuffer(mono, sampleRate)
+    }
+
+    /** Fast header check from raw bytes. */
+    fun isWavHeaderBytes(header: ByteArray): Boolean {
+        if (header.size < 12) return false
+        return String(header, 0, 4, Charsets.US_ASCII) == "RIFF" &&
+            String(header, 8, 4, Charsets.US_ASCII) == "WAVE"
     }
 
     /** Fast check without decoding the entire file. */
@@ -104,8 +143,7 @@ object WavCodec {
         return runCatching {
             val header = ByteArray(12)
             FileInputStream(file).use { it.read(header) }
-            String(header, 0, 4, Charsets.US_ASCII) == "RIFF" &&
-                String(header, 8, 4, Charsets.US_ASCII) == "WAVE"
+            isWavHeaderBytes(header)
         }.getOrDefault(false)
     }
 }
